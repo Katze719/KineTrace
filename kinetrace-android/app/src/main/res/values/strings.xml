@@ -1,0 +1,32 @@
+<resources>
+    <string name="app_name">KineTrace</string>
+    <string name="demo">Demo</string>
+    <string name="starting_camera">Starting camera…</string>
+    <string name="video_mode">Video mode</string>
+    <string name="tracking_only">Tracking only\nNothing is saved.</string>
+    <string name="stop_tracking">Stop tracking</string>
+    <string name="record">Record</string>
+    <string name="stop_recording">Stop recording</string>
+    <string name="square">Square</string>
+    <string name="export_video">Export</string>
+    <string name="exporting">Exporting…</string>
+    <string name="compare">Compare</string>
+    <string name="recordings">Recordings</string>
+    <string name="original">Original</string>
+    <string name="reframed">Reframed</string>
+    <string name="back">Back</string>
+    <string name="tracking_test">Tracking test\nOnly metrics are saved.</string>
+    <string name="tracking">Tracking subject</string>
+    <string name="occluded">Subject briefly hidden</string>
+    <string name="lost">Subject lost. Tap to retry.</string>
+    <string name="draw_box">Drag to select an area.</string>
+    <string name="select_subject">Tap a subject or drag to select an area.</string>
+    <string name="recording_status">● %1$ds\n%2$s</string>
+    <string name="error">Something went wrong.</string>
+    <string name="camera_permission">Allow camera access in Settings.</string>
+    <string name="camera_unavailable">Camera unavailable</string>
+    <string name="no_camera_frames">No camera feed</string>
+    <string name="unsupported_streams">No compatible camera streams found.</string>
+    <string name="unsupported_recording">This camera does not support the selected recording format.</string>
+    <string name="track_missing">The original video was saved, but the track is missing.</string>
+</resources>

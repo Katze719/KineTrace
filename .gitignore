@@ -1,0 +1,11 @@
+target/
+build/
+.gradle/
+local.properties
+*.apk
+__pycache__/
+.venv/
+demo/
+.cxx/
+.kotlin/
+.ruff_cache/

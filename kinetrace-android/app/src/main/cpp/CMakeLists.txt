@@ -1,0 +1,15 @@
+cmake_minimum_required(VERSION 3.22)
+project(kinetrace LANGUAGES CXX)
+get_filename_component(ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+set(CORE "${ROOT}/kinetrace-core")
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    set(TRIPLE aarch64-linux-android)
+else()
+    set(TRIPLE x86_64-linux-android)
+endif()
+add_library(kinetrace SHARED camera.cpp "${CORE}/src/image.cpp" "${CORE}/src/tracker.cpp")
+target_include_directories(kinetrace PRIVATE "${CORE}/include")
+target_link_options(kinetrace PRIVATE "-Wl,-z,max-page-size=16384")
+target_link_libraries(kinetrace PRIVATE
+    "${ROOT}/target/${TRIPLE}/release/libkinetrace_runtime.a"
+    camera2ndk mediandk android log dl)

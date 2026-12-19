@@ -1,0 +1,51 @@
+plugins {
+    id 'com.android.application' version '8.7.2'
+    id 'org.jetbrains.kotlin.android' version '2.1.20'
+}
+
+android {
+    namespace "dev.kinetrace"
+    compileSdk 35
+    ndkVersion "27.2.12479018"
+    defaultConfig {
+        applicationId "dev.kinetrace"
+        minSdk 29
+        targetSdk 35
+        versionCode 3
+        versionName "0.3"
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        externalNativeBuild {
+            cmake { cppFlags "-std=c++23 -O3 -Wall" }
+        }
+    }
+    externalNativeBuild {
+        cmake { path "src/main/cpp/CMakeLists.txt"; version "3.22.1" }
+    }
+    buildFeatures { buildConfig true }
+    buildTypes {
+        debug { buildConfigField 'boolean', 'SOUND', 'true' }
+        release { buildConfigField 'boolean', 'SOUND', 'true' }
+        silent {
+            initWith debug
+            applicationIdSuffix '.silent'
+            matchingFallbacks = ['debug']
+            buildConfigField 'boolean', 'SOUND', 'false'
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+tasks.register("rustRuntime", Exec) {
+    workingDir rootProject.file("..")
+    commandLine "cargo", "build", "--locked", "--release", "--lib", "--target", "aarch64-linux-android", "--target", "x86_64-linux-android"
+}
+tasks.named("preBuild").configure { dependsOn "rustRuntime" }
+
+dependencies {
+    implementation 'androidx.media3:media3-transformer:1.6.1'
+    implementation 'androidx.media3:media3-effect:1.6.1'
+}

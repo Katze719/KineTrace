@@ -1,0 +1,302 @@
+#include "frame_signal.hpp"
+#include <android/log.h>
+#include <android/native_window_jni.h>
+#include <android/trace.h>
+#include <array>
+#include <camera/NdkCameraManager.h>
+#include <cstdint>
+#include <jni.h>
+#include <media/NdkImageReader.h>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+extern "C" {
+struct Live;
+Live *live_new(uint32_t, uint32_t, uint32_t, uint32_t, int, bool);
+void live_destroy(Live *);
+void live_begin(Live *);
+void live_end(Live *);
+void live_clear_target(Live *);
+bool live_preview(Live *, bool, bool);
+bool live_measurements(Live *, const char *);
+void live_format(Live *, bool);
+bool live_frame(Live *, const uint8_t *, size_t, size_t, size_t, int64_t,
+                int64_t, const float *, int, float *);
+bool live_save(Live *, const char *, int64_t, int64_t);
+bool path_compute(const char *, uint32_t, uint32_t, const int64_t *, float *,
+                  size_t);
+}
+
+namespace {
+struct Text {
+  JNIEnv *env;
+  jstring val;
+  const char *str;
+  Text(JNIEnv *e, jstring s)
+      : env(e), val(s), str(e->GetStringUTFChars(s, nullptr)) {}
+  ~Text() { env->ReleaseStringUTFChars(val, str); }
+};
+void error(void *, ACameraDevice *, int status) {
+  __android_log_print(ANDROID_LOG_ERROR, "KineTrace", "camera error %d",
+                      status);
+}
+void disconnected(void *, ACameraDevice *) { error(nullptr, nullptr, -1); }
+void state(void *, ACameraCaptureSession *) {}
+
+struct Capture {
+  FrameSignal signal;
+  ACameraCaptureSession *session = nullptr;
+  ACaptureRequest *request = nullptr;
+  ACaptureSessionOutputContainer *container = nullptr;
+  AImageReader *reader = nullptr;
+  ANativeWindow *encoder = nullptr;
+  std::vector<ACaptureSessionOutput *> outputs;
+  std::vector<ACameraOutputTarget *> targets;
+  ~Capture() {
+    if (session) {
+      ACameraCaptureSession_stopRepeating(session);
+      ACameraCaptureSession_close(session);
+    }
+    if (request)
+      ACaptureRequest_free(request);
+    for (auto t : targets)
+      ACameraOutputTarget_free(t);
+    if (container)
+      ACaptureSessionOutputContainer_free(container);
+    for (auto o : outputs)
+      ACaptureSessionOutput_free(o);
+    if (reader)
+      AImageReader_delete(reader);
+    if (encoder)
+      ANativeWindow_release(encoder);
+  }
+  bool attach(ANativeWindow *window) {
+    ACaptureSessionOutput *out = nullptr;
+    ACameraOutputTarget *target = nullptr;
+    if (!window || ACaptureSessionOutput_create(window, &out) != ACAMERA_OK)
+      return false;
+    outputs.push_back(out);
+    if (ACaptureSessionOutputContainer_add(container, out) != ACAMERA_OK ||
+        ACameraOutputTarget_create(window, &target) != ACAMERA_OK)
+      return false;
+    targets.push_back(target);
+    return ACaptureRequest_addTarget(request, target) == ACAMERA_OK;
+  }
+};
+
+struct Engine {
+  ACameraManager *manager = ACameraManager_create();
+  ACameraDevice *device = nullptr;
+  ANativeWindow *preview = nullptr;
+  Live *live = nullptr;
+  std::unique_ptr<Capture> capture;
+  int width, height, minFps, maxFps;
+  uint64_t id = 0;
+  bool realtime = false;
+  ~Engine() {
+    capture.reset();
+    if (device)
+      ACameraDevice_close(device);
+    if (manager)
+      ACameraManager_delete(manager);
+    if (preview)
+      ANativeWindow_release(preview);
+    live_destroy(live);
+  }
+  bool configure(JNIEnv *env, jobject surface) {
+    live_end(live);
+    capture.reset();
+    auto c = std::make_unique<Capture>();
+    ANativeWindow *image = nullptr;
+    if (AImageReader_new(width, height, AIMAGE_FORMAT_YUV_420_888, 3,
+                         &c->reader) != AMEDIA_OK ||
+        AImageReader_getWindow(c->reader, &image) != AMEDIA_OK ||
+        !c->signal.listen(c->reader) ||
+        ACaptureSessionOutputContainer_create(&c->container) != ACAMERA_OK ||
+        ACameraDevice_createCaptureRequest(
+            device, surface ? TEMPLATE_RECORD : TEMPLATE_PREVIEW,
+            &c->request) != ACAMERA_OK ||
+        !c->attach(preview) || !c->attach(image))
+      return false;
+    if (surface) {
+      c->encoder = ANativeWindow_fromSurface(env, surface);
+      if (!c->attach(c->encoder))
+        return false;
+    }
+    int32_t fps[] = {minFps, maxFps};
+    ACaptureRequest_setEntry_i32(c->request,
+                                 ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
+    uint8_t off = ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
+    ACaptureRequest_setEntry_u8(
+        c->request, ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE, 1, &off);
+    ACameraCaptureSession_stateCallbacks callbacks{nullptr, state, state,
+                                                   state};
+    if (ACameraDevice_createCaptureSession(device, c->container, &callbacks,
+                                           &c->session) != ACAMERA_OK ||
+        ACameraCaptureSession_setRepeatingRequest(
+            c->session, nullptr, 1, &c->request, nullptr) != ACAMERA_OK)
+      return false;
+    if (surface)
+      live_begin(live);
+    capture = std::move(c);
+    return true;
+  }
+};
+Engine *engine(jlong ptr) { return reinterpret_cast<Engine *>(ptr); }
+} // namespace
+#define KT_JNI extern "C" JNIEXPORT
+KT_JNI jlong JNICALL Java_dev_kinetrace_Native_open(
+    JNIEnv *env, jobject, jstring id, jobject surface, jint w, jint h, jint aw,
+    jint ah, jint rotation, jboolean realtime, jint minFps, jint maxFps) {
+  auto e = std::make_unique<Engine>();
+  e->realtime = realtime;
+  e->width = aw;
+  e->height = ah;
+  e->minFps = minFps;
+  e->maxFps = maxFps;
+  e->preview = ANativeWindow_fromSurface(env, surface);
+  e->live = live_new(w, h, aw, ah, rotation, realtime);
+  ACameraDevice_StateCallbacks callbacks{nullptr, disconnected, error};
+  Text camera(env, id);
+  if (!e->manager || !e->live || !e->preview ||
+      ACameraManager_openCamera(e->manager, camera.str, &callbacks,
+                                &e->device) != ACAMERA_OK ||
+      !e->configure(env, nullptr))
+    return 0;
+  return reinterpret_cast<jlong>(e.release());
+}
+KT_JNI void JNICALL Java_dev_kinetrace_Native_clearTarget(JNIEnv *, jobject,
+                                                          jlong ptr) {
+  live_clear_target(engine(ptr)->live);
+}
+KT_JNI void JNICALL Java_dev_kinetrace_Native_close(JNIEnv *, jobject,
+                                                    jlong ptr) {
+  delete engine(ptr);
+}
+KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_configure(JNIEnv *env,
+                                                            jobject, jlong ptr,
+                                                            jobject encoder) {
+  return engine(ptr)->configure(env, encoder);
+}
+KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_preview(JNIEnv *, jobject,
+                                                          jlong ptr,
+                                                          jboolean enabled,
+                                                          jboolean benchmark) {
+  return live_preview(engine(ptr)->live, enabled, benchmark);
+}
+KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_measurements(JNIEnv *env,
+                                                               jobject,
+                                                               jlong ptr,
+                                                               jstring path) {
+  Text name(env, path);
+  return live_measurements(engine(ptr)->live, name.str);
+}
+KT_JNI void JNICALL Java_dev_kinetrace_Native_format(JNIEnv *, jobject,
+                                                     jlong ptr,
+                                                     jboolean square) {
+  live_format(engine(ptr)->live, square);
+}
+KT_JNI void JNICALL Java_dev_kinetrace_Native_awaitImage(JNIEnv *, jobject,
+                                                         jlong ptr) {
+  auto &capture = engine(ptr)->capture;
+  if (capture)
+    capture->signal.wait();
+  else
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+}
+KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
+                                                    jlong ptr, jfloatArray tap,
+                                                    jint thermal,
+                                                    jfloatArray result) {
+  auto &e = *engine(ptr);
+  AImage *raw = nullptr;
+  if (!e.capture ||
+      AImageReader_acquireLatestImage(e.capture->reader, &raw) != AMEDIA_OK ||
+      !raw)
+    return 0;
+  std::unique_ptr<AImage, decltype(&AImage_delete)> image(raw, AImage_delete);
+  int len, row, pixel;
+  uint8_t *data = nullptr;
+  int64_t stamp;
+  if (AImage_getPlaneData(raw, 0, &data, &len) != AMEDIA_OK ||
+      AImage_getPlaneRowStride(raw, 0, &row) != AMEDIA_OK ||
+      AImage_getPlanePixelStride(raw, 0, &pixel) != AMEDIA_OK ||
+      AImage_getTimestamp(raw, &stamp) != AMEDIA_OK || !data || len <= 0 ||
+      row <= 0 || pixel <= 0)
+    return 0;
+  float box[4], out[12];
+  if (tap)
+    env->GetFloatArrayRegion(tap, 0, 4, box);
+  timespec now{};
+  clock_gettime(CLOCK_BOOTTIME, &now);
+  int64_t age = e.realtime
+                    ? (now.tv_sec * 1000000000LL + now.tv_nsec - stamp) / 1000
+                    : -1;
+  ATrace_setCounter("analysis frame", e.id++);
+  ATrace_setCounter("sensor us", stamp / 1000);
+  ATrace_beginSection("Y / tracking / crop");
+  bool ok = live_frame(e.live, data, len, row, pixel, stamp / 1000, age,
+                       tap ? box : nullptr, thermal, out);
+  ATrace_endSection();
+  if (!ok)
+    return 0;
+  env->SetFloatArrayRegion(result, 0, 12, out);
+  return stamp;
+}
+KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_save(JNIEnv *env, jobject,
+                                                       jlong ptr, jstring path,
+                                                       jlong origin,
+                                                       jlong duration) {
+  Text name(env, path);
+  return live_save(engine(ptr)->live, name.str, origin, duration);
+}
+KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_path(JNIEnv *env, jobject,
+                                                       jstring path, jint w,
+                                                       jint h, jlongArray times,
+                                                       jfloatArray result) {
+  Text name(env, path);
+  int n = env->GetArrayLength(times);
+  if (n <= 0 || env->GetArrayLength(result) != 4 * n)
+    return false;
+  auto pts = env->GetLongArrayElements(times, nullptr);
+  auto out = env->GetFloatArrayElements(result, nullptr);
+  bool ok = path_compute(name.str, w, h, pts, out, n);
+  env->ReleaseLongArrayElements(times, pts, JNI_ABORT);
+  env->ReleaseFloatArrayElements(result, out, 0);
+  return ok;
+}
+
+// Same 720p input and threshold on both paths. Warm caches before timing.
+#include "image.hpp"
+#include <chrono>
+#include <random>
+KT_JNI jlong JNICALL Java_dev_kinetrace_Native_differenceBench(
+    JNIEnv *, jobject, jboolean optimized) {
+  constexpr int w = 1280, h = 720;
+  std::vector<uint8_t> a(w * h), b(w * h), ref(w * h), out(w * h);
+  std::mt19937 rng(31);
+  for (auto &n : a)
+    n = rng();
+  for (auto &n : b)
+    n = rng();
+  KtView x{a.data(), w, h, w, 1}, y{b.data(), w, h, w, 1};
+  kt::difference_scalar(x, y, ref.data(), 73);
+  auto run = [&] {
+    if (optimized)
+      kt_difference(x, y, out.data(), 73);
+    else
+      kt::difference_scalar(x, y, out.data(), 73);
+  };
+  for (int i = 0; i < 5; i++)
+    run();
+  if (ref != out)
+    return -1;
+  auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 50; i++)
+    run();
+  auto elapsed = std::chrono::steady_clock::now() - start;
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() /
+         50;
+}

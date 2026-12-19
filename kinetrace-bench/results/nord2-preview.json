@@ -1,0 +1,113 @@
+{
+  "warmup_frames_per_run": 30,
+  "runs": [
+    {
+      "frames": 448,
+      "reused": 336,
+      "tracked_both": 448,
+      "state_differences": 0,
+      "max_position_delta_analysis_px": 0.0888,
+      "fps": 29.898,
+      "gaps_over_50_ms": 0,
+      "age_ms": [
+        86.266,
+        101.093,
+        110.662
+      ],
+      "baseline_mean_us": 172.968,
+      "preview_mean_us": 55.824,
+      "reduction_percent": 67.73,
+      "baseline_us": [
+        146.769,
+        390.154,
+        673.538
+      ],
+      "preview_us": [
+        10.539,
+        232.0,
+        469.307
+      ]
+    },
+    {
+      "frames": 449,
+      "reused": 266,
+      "tracked_both": 449,
+      "state_differences": 0,
+      "max_position_delta_analysis_px": 0.1589,
+      "fps": 29.899,
+      "gaps_over_50_ms": 0,
+      "age_ms": [
+        92.947,
+        108.463,
+        113.657
+      ],
+      "baseline_mean_us": 296.72,
+      "preview_mean_us": 119.287,
+      "reduction_percent": 59.8,
+      "baseline_us": [
+        208.692,
+        761.0,
+        1587.307
+      ],
+      "preview_us": [
+        19.077,
+        371.076,
+        873.846
+      ]
+    },
+    {
+      "frames": 449,
+      "reused": 331,
+      "tracked_both": 449,
+      "state_differences": 0,
+      "max_position_delta_analysis_px": 0.1793,
+      "fps": 29.9,
+      "gaps_over_50_ms": 0,
+      "age_ms": [
+        89.673,
+        111.252,
+        116.801
+      ],
+      "baseline_mean_us": 284.5,
+      "preview_mean_us": 92.515,
+      "reduction_percent": 67.48,
+      "baseline_us": [
+        211.0,
+        553.846,
+        1041.231
+      ],
+      "preview_us": [
+        13.231,
+        318.461,
+        896.0
+      ]
+    }
+  ],
+  "combined": {
+    "frames": 1346,
+    "reused": 933,
+    "tracked_both": 1346,
+    "state_differences": 0,
+    "max_position_delta_analysis_px": 0.1793,
+    "fps": 29.899,
+    "gaps_over_50_ms": 0,
+    "age_ms": [
+      88.666,
+      107.807,
+      115.416
+    ],
+    "baseline_mean_us": 251.454,
+    "preview_mean_us": 89.233,
+    "reduction_percent": 64.51,
+    "baseline_us": [
+      188.308,
+      577.231,
+      1041.154
+    ],
+    "preview_us": [
+      12.846,
+      316.923,
+      791.923
+    ]
+  }
+}

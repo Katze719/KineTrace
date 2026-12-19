@@ -1,0 +1,146 @@
+{
+  "cpu": "AMD Ryzen 5 5600X 6-Core Processor",
+  "kernel": "7.3.8-200.fc44.x86_64",
+  "clip": "car.mp4",
+  "release_sha256": "8b2d21251e42d09043dd169c8699d1ddee23f63848ccee26cc88e13c5046a621",
+  "source_sha256": "83fa655f896fcd88df0d20be4d3b2c28b9a9c296d9e23e5584aff784448a5651",
+  "model": "sparse-LK",
+  "runs": 3,
+  "source": [
+    960,
+    540
+  ],
+  "analysis": [
+    640,
+    360
+  ],
+  "track_sha256": "288cbdccde7d2881b399fa76b8df7e1a3fdcb3a96f77ce5667cb9c257ea559a2",
+  "workers": 1,
+  "median_p99_us": {
+    "1": 947,
+    "2": 1328
+  },
+  "measurements": [
+    {
+      "workers": 1,
+      "trace": false,
+      "seconds": 0.5203,
+      "p50_us": 543,
+      "p95_us": 827,
+      "p99_us": 933
+    },
+    {
+      "workers": 1,
+      "trace": true,
+      "seconds": 0.5208,
+      "p50_us": 529,
+      "p95_us": 806,
+      "p99_us": 938,
+      "buffer_median_us": 192.531,
+      "prepare_median_us": 303.6495,
+      "tracker_median_us": 182.1415
+    },
+    {
+      "workers": 2,
+      "trace": false,
+      "seconds": 0.4971,
+      "p50_us": 580,
+      "p95_us": 1193,
+      "p99_us": 1328
+    },
+    {
+      "workers": 2,
+      "trace": true,
+      "seconds": 0.5022,
+      "p50_us": 589,
+      "p95_us": 1173,
+      "p99_us": 1366,
+      "buffer_median_us": 0.7064999999999999,
+      "prepare_median_us": 322.464,
+      "tracker_median_us": 194.10399999999998
+    },
+    {
+      "workers": 1,
+      "trace": false,
+      "seconds": 0.5205,
+      "p50_us": 536,
+      "p95_us": 799,
+      "p99_us": 1041
+    },
+    {
+      "workers": 1,
+      "trace": true,
+      "seconds": 0.5341,
+      "p50_us": 532,
+      "p95_us": 892,
+      "p99_us": 949,
+      "buffer_median_us": 176.666,
+      "prepare_median_us": 308.038,
+      "tracker_median_us": 184.566
+    },
+    {
+      "workers": 2,
+      "trace": false,
+      "seconds": 0.4966,
+      "p50_us": 589,
+      "p95_us": 1247,
+      "p99_us": 1536
+    },
+    {
+      "workers": 2,
+      "trace": true,
+      "seconds": 0.499,
+      "p50_us": 596,
+      "p95_us": 1150,
+      "p99_us": 1375,
+      "buffer_median_us": 0.606,
+      "prepare_median_us": 315.26599999999996,
+      "tracker_median_us": 199.925
+    },
+    {
+      "workers": 1,
+      "trace": false,
+      "seconds": 0.5232,
+      "p50_us": 542,
+      "p95_us": 799,
+      "p99_us": 947
+    },
+    {
+      "workers": 1,
+      "trace": true,
+      "seconds": 0.5765,
+      "p50_us": 590,
+      "p95_us": 1035,
+      "p99_us": 1807,
+      "buffer_median_us": 194.67950000000002,
+      "prepare_median_us": 311.60900000000004,
+      "tracker_median_us": 202.2595
+    },
+    {
+      "workers": 2,
+      "trace": false,
+      "seconds": 0.5355,
+      "p50_us": 565,
+      "p95_us": 1154,
+      "p99_us": 1288
+    },
+    {
+      "workers": 2,
+      "trace": true,
+      "seconds": 0.5,
+      "p50_us": 568,
+      "p95_us": 1282,
+      "p99_us": 1455,
+      "buffer_median_us": 0.376,
+      "prepare_median_us": 313.8135,
+      "tracker_median_us": 197.946
+    }
+  ],
+  "difference": {
+    "p50_ns": {
+      "cpu": 52949,
+      "vulkan": 377197
+    },
+    "backend": "cpu"
+  }
+}

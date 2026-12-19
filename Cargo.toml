@@ -1,0 +1,6 @@
+[workspace]
+members = ["kinetrace-runtime", "kinetrace-bench", "kinetrace-bpf"]
+default-members = ["kinetrace-runtime"]
+resolver = "2"
+[profile.release]
+debug = 1

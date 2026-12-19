@@ -1,0 +1,11 @@
+[package]
+name = "kinetrace-bpf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+libbpf-rs = "0.28"
+[build-dependencies]
+libbpf-cargo = "0.28"

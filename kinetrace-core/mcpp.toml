@@ -1,0 +1,26 @@
+[package]
+name = "kinetrace-core"
+version = "0.1.0"
+standard = "c++23"
+description = "Stride-aware image kernels and sparse optical flow"
+
+[build]
+sources = ["src/image.cpp", "src/tracker.cpp"]
+include_dirs = ["include"]
+cxxflags = ["-O3", "-fPIC"]
+
+[targets.kinetrace_core]
+kind = "lib"
+
+[features]
+reference = []
+
+[targets.reference]
+kind = "bin"
+main = "tools/reference.cpp"
+required_features = ["reference"]
+
+[targets.device_bench]
+kind = "bin"
+main = "tools/device_bench.cpp"
+required_features = ["reference"]

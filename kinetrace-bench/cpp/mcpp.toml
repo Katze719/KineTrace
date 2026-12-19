@@ -1,0 +1,14 @@
+[package]
+name = "kinetrace-bench"
+version = "0.1.0"
+standard = "c++23"
+
+[build]
+sources = ["target/benchmark-1.9.4/src/*.cc", "../../kinetrace-core/src/image.cpp"]
+include_dirs = ["../../kinetrace-core/include", "target/benchmark-1.9.4/include", "target/benchmark-1.9.4/src"]
+cxxflags = ["-O3", "-DNDEBUG", "-pthread", "-DBENCHMARK_STATIC_DEFINE"]
+ldflags = ["-pthread"]
+
+[targets.kernels]
+kind = "bin"
+main = "src/kernels.cpp"
