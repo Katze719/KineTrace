@@ -9,3 +9,4 @@ demo/
 .cxx/
 .kotlin/
 .ruff_cache/
+.vscode/

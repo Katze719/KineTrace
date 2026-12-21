@@ -23,6 +23,18 @@ void kt_destroy(KtTracker *tracker);
 void kt_clear_target(KtTracker *tracker);
 // Optional bounded reuse for a quiet live preview. Disabled by default.
 void kt_stationary_mode(KtTracker *tracker, int enabled);
+// Hybrid mode uses sensor timestamps to align asynchronous model results.
+// The 32x32 foreground grid is relative to the normalized mask bounds.
+void kt_hybrid(KtTracker *tracker);
+int kt_refine(KtTracker *tracker, int64_t time_us, const KtBox *box,
+              float quality, const uint8_t *foreground);
+// Video only. Relative background shift (frame fractions), roll (radians),
+// log scale and continuous subject orientation (radians).
+// 0 disables estimation, 1 measures consecutive frames, 2 also registers
+// against the next frame as a fixed reference until this is called again.
+void kt_video_motion(KtTracker *tracker, int mode);
+void kt_read_motion(const KtTracker *tracker, float *out);
+void kt_pose(const KtTracker *tracker, float *similarity);
 int kt_reused(const KtTracker *tracker);
 // Monotonic microseconds, upright normalized box. A null selection continues
 // the track.

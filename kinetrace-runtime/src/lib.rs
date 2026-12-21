@@ -2,6 +2,7 @@
 mod android;
 pub mod camera;
 pub mod runtime;
+pub mod stabilization;
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -49,6 +50,10 @@ pub struct Sample {
     pub state: State,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection: Option<Tap>,
+    /// Cumulative camera dx, dy, roll, log scale, and unwrapped subject roll.
+    /// Omitted for older clips and Linux replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<[f32; 5]>,
 }
 
 pub fn valid_box([x, y, w, h]: Rect) -> bool {
@@ -75,7 +80,9 @@ pub fn read_track(reader: impl std::io::BufRead) -> Result<(Header, Vec<Sample>)
         ensure!(
             s.pts_us > last
                 && (s.state == State::Idle || valid_box(s.box_xywh))
-                && (0.0..=1.0).contains(&s.confidence),
+                && (0.0..=1.0).contains(&s.confidence)
+                && s.motion
+                    .is_none_or(|m| m.iter().all(|v| v.is_finite() && v.abs() < 1e6)),
             "invalid track at {} us",
             s.pts_us
         );
@@ -196,6 +203,7 @@ impl Tracker {
             confidence: det.confidence,
             state,
             selection,
+            motion: None,
         })
     }
 }

@@ -47,6 +47,24 @@ pub fn interpolate(samples: &[Sample], time: i64) -> Option<Sample> {
     let k = samples.partition_point(|s| s.pts_us <= time);
     let mut a = *samples.get(k.checked_sub(1)?)?;
     let elapsed = time - a.pts_us;
+    // Background motion is independent of the subject state. The object
+    // angle may only be interpolated across a continuous, reliable track.
+    if elapsed > 0
+        && let Some(b) = samples.get(k)
+        && b.pts_us - a.pts_us <= GAP_US
+        && let (Some(m), Some(next)) = (&mut a.motion, b.motion)
+    {
+        let t = elapsed as f32 / (b.pts_us - a.pts_us) as f32;
+        let n =
+            if a.track_id == b.track_id && a.state == State::Tracked && b.state == State::Tracked {
+                5
+            } else {
+                4
+            };
+        for i in 0..n {
+            m[i] += (next[i] - m[i]) * t;
+        }
+    }
     if elapsed == 0 {
         return Some(a);
     }
@@ -92,7 +110,9 @@ pub fn interpolate(samples: &[Sample], time: i64) -> Option<Sample> {
     Some(a)
 }
 
+#[derive(Clone)]
 pub struct Camera {
+    fit: Option<[f32; 2]>,
     size: [f32; 2],
     center: [f32; 2],
     speed: [f32; 2],
@@ -106,6 +126,7 @@ impl Camera {
             "invalid crop or dead zone"
         );
         Ok(Self {
+            fit: None,
             size: std::array::from_fn(|i| crop[i] as f32 / source[i] as f32),
             center: [0.5; 2],
             speed: [0.; 2],
@@ -113,15 +134,51 @@ impl Camera {
             dead,
         })
     }
+    /// Keep a large subject in frame, preserving the output aspect ratio.
+    /// The fixed crop remains the closest view and is the default for replay.
+    pub fn fit_subject(mut self) -> Self {
+        self.fit = Some(self.size);
+        self
+    }
+
+    fn accommodate(&mut self, rect: Rect, dt: f32, base: [f32; 2]) {
+        let limit = 1. / base[0].max(base[1]);
+        let required = (rect[2] / base[0]).max(rect[3] / base[1]).clamp(1., limit);
+        let target = (1.12 * (rect[2] / base[0]).max(rect[3] / base[1])).clamp(1., limit);
+        let current = self.size[0] / base[0];
+        // Expand as soon as the subject would clip. Ease back in more
+        // slowly so a few partial masks cannot cause an abrupt zoom.
+        let rate = if target > current { 8. } else { 1.2 };
+        let next = if self.last.is_none() {
+            target
+        } else {
+            (current + (target - current) * (1. - (-dt * rate).exp())).max(required)
+        };
+        self.size = base.map(|n| (n * next).min(1.));
+    }
+
     pub fn update(&mut self, time: i64, sample: Option<Sample>) -> Rect {
         if let Some(s) = sample.filter(|s| matches!(s.state, State::Tracked | State::Predicted)) {
             let dt = self
                 .last
                 .map_or(0., |t| ((time - t) as f32 * 1e-6).clamp(0., 0.1));
+            if let Some(base) = self.fit
+                && s.state == State::Tracked
+            {
+                self.accommodate(s.box_xywh, dt, base);
+            }
             for i in 0..2 {
                 let half = self.size[i] / 2.;
                 let subject = s.box_xywh[i] + s.box_xywh[i + 2] * 0.5;
-                let bound = |p: f32| p.clamp(half, 1. - half);
+                let bound = |p: f32| {
+                    let p = if self.fit.is_some() && s.state == State::Tracked {
+                        let space = (self.size[i] - s.box_xywh[i + 2]).max(0.) * 0.5;
+                        p.clamp(subject - space, subject + space)
+                    } else {
+                        p
+                    };
+                    p.clamp(half, 1. - half)
+                };
                 if self.last.is_none() {
                     self.center[i] = bound(subject);
                     continue;

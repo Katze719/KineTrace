@@ -1,0 +1,20 @@
+This directory includes model weights derived from third-party open-source
+models licensed under the Apache License, Version 2.0:
+
+1. EdgeTAM (edgetam.pt pretrained checkpoint)
+   Copyright Meta Platforms, Inc. and affiliates.
+   Licensed under the Apache License, Version 2.0
+   https://github.com/facebookresearch/EdgeTAM
+
+2. SAM 2 (model architecture that EdgeTAM builds on)
+   Copyright Meta Platforms, Inc. and affiliates.
+   Licensed under the Apache License, Version 2.0
+   https://github.com/facebookresearch/sam2
+
+3. RepViT (image encoder backbone architecture)
+   The RepViT authors.
+   Licensed under the Apache License, Version 2.0
+   https://github.com/THU-MIG/RepViT
+
+You may obtain a copy of the Apache License, Version 2.0 at:
+   http://www.apache.org/licenses/LICENSE-2.0

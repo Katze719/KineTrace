@@ -1,7 +1,7 @@
 // Accessed on a single camera handler. No Java references or camera buffers escape a call.
 use super::*;
-use camera::Camera;
 use runtime::Adaptive;
+use stabilization::Stabilizer;
 use std::{
     ffi::{CStr, c_char},
     fs::File,
@@ -21,7 +21,10 @@ struct Frame {
 pub struct Live {
     tracker: Tracker,
     comparison: Option<Comparison>,
-    camera: Camera,
+    camera: Stabilizer,
+    options: u32,
+    motion: [f32; 4],
+    video: bool,
     header: Header,
     rotated: Vec<u8>,
     policy: Adaptive,
@@ -48,7 +51,8 @@ pub extern "C" fn live_new(
     let Ok(tracker) = Tracker::new(analysis) else {
         return std::ptr::null_mut();
     };
-    let Ok(camera) = Camera::new(source, source.map(|n| n / 3 * 2), 0.1) else {
+    unsafe { kt_hybrid(tracker.inner.as_ptr()) };
+    let Ok(camera) = Stabilizer::new(source, source.map(|n| n / 3 * 2), 3) else {
         return std::ptr::null_mut();
     };
     let header = Header {
@@ -68,6 +72,9 @@ pub extern "C" fn live_new(
         tracker,
         comparison: None,
         camera,
+        options: 3,
+        motion: [0.; 4],
+        video: false,
         header,
         rotated: vec![0; (aw * ah) as usize],
         policy: Adaptive::default(),
@@ -88,7 +95,35 @@ unsafe extern "C" {
     fn ATrace_endSection();
     fn kt_clear_target(tracker: *mut c_void);
     fn kt_stationary_mode(tracker: *mut c_void, enabled: i32);
+    fn kt_hybrid(tracker: *mut c_void);
+    fn kt_refine(
+        tracker: *mut c_void,
+        pts: i64,
+        rect: *const Rect,
+        quality: f32,
+        region: *const u8,
+    ) -> i32;
+    fn kt_video_motion(tracker: *mut c_void, mode: i32);
+    fn kt_read_motion(tracker: *const c_void, out: *mut f32);
+    fn kt_pose(tracker: *const c_void, out: *mut f32);
     fn kt_reused(tracker: *const c_void) -> i32;
+}
+
+// Only a user selection starts a new track. Corrections can arrive after
+// multiple camera frames and must never cross a selection boundary.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn live_refine(
+    live: &mut Live,
+    pts: i64,
+    id: u64,
+    rect: &Rect,
+    quality: f32,
+    region: *const u8,
+) -> bool {
+    id != 0
+        && id == live.tracker.id
+        && valid_box(*rect)
+        && unsafe { kt_refine(live.tracker.inner.as_ptr(), pts, rect, quality, region) != 0 }
 }
 
 // Only the explicit preview benchmark creates the second tracker. No image,
@@ -117,7 +152,7 @@ pub unsafe extern "C" fn live_clear_target(live: &mut Live) {
     if !live.recording && live.comparison.is_none() {
         unsafe {
             kt_clear_target(live.tracker.inner.as_ptr());
-            live_format(live, live.square);
+            live_format(live, live.square, live.options);
         }
     }
 }
@@ -125,6 +160,8 @@ pub unsafe extern "C" fn live_clear_target(live: &mut Live) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn live_preview(live: &mut Live, enabled: bool, benchmark: bool) -> bool {
     unsafe {
+        live.video = !enabled;
+        kt_video_motion(live.tracker.inner.as_ptr(), i32::from(live.video));
         kt_stationary_mode(live.tracker.inner.as_ptr(), i32::from(enabled));
     }
     live.comparison = if enabled && benchmark {
@@ -183,14 +220,24 @@ pub unsafe extern "C" fn live_measurements(live: &mut Live, path: *const c_char)
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn live_format(live: &mut Live, square: bool) {
+pub unsafe extern "C" fn live_format(live: &mut Live, square: bool, options: u32) {
+    live.options = options;
+    if live.video {
+        let mode = if options & stabilization::START_FRAME != 0 {
+            2
+        } else {
+            1
+        };
+        unsafe { kt_video_motion(live.tracker.inner.as_ptr(), mode) };
+        live.motion = [0.; 4];
+    }
     live.square = square;
     let size = live.header.source;
     let mut crop = size.map(|n| n / 3 * 2);
     if square {
         crop = [crop[0].min(crop[1]); 2];
     }
-    live.camera = Camera::new(size, crop, 0.1).unwrap();
+    live.camera = Stabilizer::new(size, crop, options).unwrap();
 }
 // Stop buffering metadata even when the encoder fails before live_save.
 #[unsafe(no_mangle)]
@@ -203,7 +250,8 @@ pub unsafe extern "C" fn live_begin(live: &mut Live) {
     live.frames.clear();
     live.frames.reserve(30 * 60 * 30);
     live.recording = true;
-    unsafe { live_format(live, live.square) };
+    // The first frame from the recording session replaces the preview reference.
+    unsafe { live_format(live, live.square, live.options) };
 }
 
 #[unsafe(no_mangle)]
@@ -217,7 +265,7 @@ pub unsafe extern "C" fn live_frame(
     age: i64,
     tap: *const Rect,
     thermal: i32,
-    out: &mut [f32; 12],
+    out: &mut [f32; 18],
 ) -> bool {
     let start = Instant::now();
     let raw = unsafe { std::slice::from_raw_parts(data, len) };
@@ -302,12 +350,21 @@ pub unsafe extern "C" fn live_frame(
     unsafe {
         ATrace_endSection();
     }
-    let Ok(sample) = detection else {
+    let Ok(mut sample) = detection else {
         return false;
     };
     live.id += 1;
     unsafe {
         ATrace_beginSection(c"crop".as_ptr());
+    }
+    if live.video {
+        let mut m = [0.; 5];
+        unsafe { kt_read_motion(live.tracker.inner.as_ptr(), m.as_mut_ptr()) };
+        for (total, delta) in live.motion.iter_mut().zip(&mut m) {
+            *total += *delta;
+            *delta = *total;
+        }
+        sample.motion = Some(m);
     }
     let crop = live.camera.update(pts, Some(sample));
     unsafe {
@@ -316,11 +373,14 @@ pub unsafe extern "C" fn live_frame(
     let cost = (start.elapsed().as_nanos() as u64).saturating_sub(additional_ns) / 1000;
     let change = live.policy.observe(cost, thermal);
     out[..4].copy_from_slice(&sample.box_xywh);
-    out[4..8].copy_from_slice(&crop);
+    out[4..8].copy_from_slice(&crop[..4]);
+    out[17] = crop[4];
     out[8] = sample.state as u8 as f32;
     out[9] = sample.confidence;
     out[10] = quality as f32;
     out[11] = cost as f32 / 1000.;
+    out[12] = sample.track_id as f32;
+    unsafe { kt_pose(live.tracker.inner.as_ptr(), out[13..].as_mut_ptr()) };
     if live.recording {
         live.frames.push(Frame {
             sample,
@@ -417,6 +477,7 @@ pub unsafe extern "C" fn path_compute(
     times: *const i64,
     out: *mut f32,
     len: usize,
+    options: u32,
 ) -> bool {
     let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
         return false;
@@ -427,13 +488,18 @@ pub unsafe extern "C" fn path_compute(
     let Ok((header, samples)) = read_track(BufReader::new(file)) else {
         return false;
     };
-    let Ok(mut camera) = Camera::new(header.source, [w, h], 0.1) else {
+    let Ok(camera) = Stabilizer::new(header.source, [w, h], options) else {
         return false;
     };
     let times = unsafe { std::slice::from_raw_parts(times, len) };
-    let rects = unsafe { std::slice::from_raw_parts_mut(out, len * 4) };
-    for (&t, rect) in times.iter().zip(rects.as_chunks_mut::<4>().0.iter_mut()) {
-        rect.copy_from_slice(&camera.at(&samples, t, 0));
+    let rects = unsafe { std::slice::from_raw_parts_mut(out, len * 5) };
+    for (rect, crop) in rects
+        .as_chunks_mut::<5>()
+        .0
+        .iter_mut()
+        .zip(camera.path(&samples, times))
+    {
+        *rect = crop;
     }
     true
 }

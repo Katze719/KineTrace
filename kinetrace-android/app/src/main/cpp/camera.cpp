@@ -1,4 +1,5 @@
 #include "frame_signal.hpp"
+#include "yuv.hpp"
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <android/trace.h>
@@ -19,14 +20,16 @@ void live_destroy(Live *);
 void live_begin(Live *);
 void live_end(Live *);
 void live_clear_target(Live *);
+bool live_refine(Live *, int64_t, uint64_t, const KtBox *, float,
+                 const uint8_t *);
 bool live_preview(Live *, bool, bool);
 bool live_measurements(Live *, const char *);
-void live_format(Live *, bool);
+void live_format(Live *, bool, uint32_t);
 bool live_frame(Live *, const uint8_t *, size_t, size_t, size_t, int64_t,
                 int64_t, const float *, int, float *);
 bool live_save(Live *, const char *, int64_t, int64_t);
 bool path_compute(const char *, uint32_t, uint32_t, const int64_t *, float *,
-                  size_t);
+                  size_t, uint32_t);
 }
 
 namespace {
@@ -92,7 +95,8 @@ struct Engine {
   ANativeWindow *preview = nullptr;
   Live *live = nullptr;
   std::unique_ptr<Capture> capture;
-  int width, height, minFps, maxFps;
+  int width, height, minFps, maxFps, rotation;
+  std::vector<uint8_t> reduced;
   uint64_t id = 0;
   bool realtime = false;
   ~Engine() {
@@ -157,6 +161,12 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_open(
   e->minFps = minFps;
   e->maxFps = maxFps;
   e->preview = ANativeWindow_fromSurface(env, surface);
+  e->rotation = rotation;
+  if (aw >= 960) {
+    aw /= 2;
+    ah /= 2;
+    e->reduced.resize(aw * ah);
+  }
   e->live = live_new(w, h, aw, ah, rotation, realtime);
   ACameraDevice_StateCallbacks callbacks{nullptr, disconnected, error};
   Text camera(env, id);
@@ -194,9 +204,9 @@ KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_measurements(JNIEnv *env,
   return live_measurements(engine(ptr)->live, name.str);
 }
 KT_JNI void JNICALL Java_dev_kinetrace_Native_format(JNIEnv *, jobject,
-                                                     jlong ptr,
-                                                     jboolean square) {
-  live_format(engine(ptr)->live, square);
+                                                     jlong ptr, jboolean square,
+                                                     jint options) {
+  live_format(engine(ptr)->live, square, options);
 }
 KT_JNI void JNICALL Java_dev_kinetrace_Native_awaitImage(JNIEnv *, jobject,
                                                          jlong ptr) {
@@ -206,10 +216,38 @@ KT_JNI void JNICALL Java_dev_kinetrace_Native_awaitImage(JNIEnv *, jobject,
   else
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
 }
+KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_refine(
+    JNIEnv *env, jobject, jlong ptr, jlong stamp, jlong id, jfloatArray box,
+    jfloat quality, jbyteArray region) {
+  if (env->GetArrayLength(box) != 4 || env->GetArrayLength(region) != 1024)
+    return false;
+  float b[4];
+  env->GetFloatArrayRegion(box, 0, 4, b);
+  KtBox rect{b[0], b[1], b[2], b[3]};
+  jbyte mask[1024];
+  env->GetByteArrayRegion(region, 0, 1024, mask);
+  return live_refine(engine(ptr)->live, stamp / 1000, id, &rect, quality,
+                     reinterpret_cast<uint8_t *>(mask));
+}
+
+static bool plane(AImage *image, int i, int w, int h, KtView &v) {
+  int len;
+  uint8_t *data;
+  if (AImage_getPlaneData(image, i, &data, &len) != AMEDIA_OK ||
+      AImage_getPlaneRowStride(image, i, &v.row) != AMEDIA_OK ||
+      AImage_getPlanePixelStride(image, i, &v.pixel) != AMEDIA_OK)
+    return false;
+  v.data = data;
+  v.width = w;
+  v.height = h;
+  return kt::readable(v, len);
+}
+
 KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
                                                     jlong ptr, jfloatArray tap,
                                                     jint thermal,
-                                                    jfloatArray result) {
+                                                    jfloatArray result,
+                                                    jobject rgba) {
   auto &e = *engine(ptr);
   AImage *raw = nullptr;
   if (!e.capture ||
@@ -217,16 +255,27 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
       !raw)
     return 0;
   std::unique_ptr<AImage, decltype(&AImage_delete)> image(raw, AImage_delete);
-  int len, row, pixel;
-  uint8_t *data = nullptr;
   int64_t stamp;
-  if (AImage_getPlaneData(raw, 0, &data, &len) != AMEDIA_OK ||
-      AImage_getPlaneRowStride(raw, 0, &row) != AMEDIA_OK ||
-      AImage_getPlanePixelStride(raw, 0, &pixel) != AMEDIA_OK ||
-      AImage_getTimestamp(raw, &stamp) != AMEDIA_OK || !data || len <= 0 ||
-      row <= 0 || pixel <= 0)
+  KtView y{};
+  if (!plane(raw, 0, e.width, e.height, y) ||
+      AImage_getTimestamp(raw, &stamp) != AMEDIA_OK)
     return 0;
-  float box[4], out[12];
+  if (!e.reduced.empty()) {
+    kt_resize(y, e.reduced.data(), e.width / 2, e.height / 2);
+    y = {e.reduced.data(), e.width / 2, e.height / 2, e.width / 2, 1};
+  }
+  float box[4], out[19]{};
+  if (rgba && env->GetDirectBufferCapacity(rgba) >= y.width * y.height * 4) {
+    KtView u{}, v{};
+    auto dst = static_cast<uint8_t *>(env->GetDirectBufferAddress(rgba));
+    if (dst && plane(raw, 1, e.width / 2, e.height / 2, u) &&
+        plane(raw, 2, e.width / 2, e.height / 2, v)) {
+      ATrace_beginSection("YUV to RGBA");
+      kt::rgba(y, u, v, e.rotation, dst);
+      ATrace_endSection();
+      out[18] = 1;
+    }
+  }
   if (tap)
     env->GetFloatArrayRegion(tap, 0, 4, box);
   timespec now{};
@@ -237,12 +286,13 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
   ATrace_setCounter("analysis frame", e.id++);
   ATrace_setCounter("sensor us", stamp / 1000);
   ATrace_beginSection("Y / tracking / crop");
-  bool ok = live_frame(e.live, data, len, row, pixel, stamp / 1000, age,
-                       tap ? box : nullptr, thermal, out);
+  bool ok = live_frame(
+      e.live, y.data, (y.height - 1) * y.row + (y.width - 1) * y.pixel + 1,
+      y.row, y.pixel, stamp / 1000, age, tap ? box : nullptr, thermal, out);
   ATrace_endSection();
   if (!ok)
     return 0;
-  env->SetFloatArrayRegion(result, 0, 12, out);
+  env->SetFloatArrayRegion(result, 0, 19, out);
   return stamp;
 }
 KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_save(JNIEnv *env, jobject,
@@ -255,14 +305,15 @@ KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_save(JNIEnv *env, jobject,
 KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_path(JNIEnv *env, jobject,
                                                        jstring path, jint w,
                                                        jint h, jlongArray times,
-                                                       jfloatArray result) {
+                                                       jfloatArray result,
+                                                       jint options) {
   Text name(env, path);
   int n = env->GetArrayLength(times);
-  if (n <= 0 || env->GetArrayLength(result) != 4 * n)
+  if (n <= 0 || env->GetArrayLength(result) != 5 * n)
     return false;
   auto pts = env->GetLongArrayElements(times, nullptr);
   auto out = env->GetFloatArrayElements(result, nullptr);
-  bool ok = path_compute(name.str, w, h, pts, out, n);
+  bool ok = path_compute(name.str, w, h, pts, out, n, options);
   env->ReleaseLongArrayElements(times, pts, JNI_ABORT);
   env->ReleaseFloatArrayElements(result, out, 0);
   return ok;

@@ -16,22 +16,17 @@ import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
 
-internal class Clip(val dir: File) {
-    val original = File(dir, "original.mp4")
-    val track = File(dir, "track.jsonl")
-    val stats = File(dir, "track.jsonl.csv")
-    fun rendered(square: Boolean) = File(dir, if (square) "square.mp4" else "follow.mp4")
-}
-
 @UnstableApi
-private class Path(clip: Clip, square: Boolean) : MatrixTransformation {
+internal class ExportPath(clip: Clip, square: Boolean, options: Int) : MatrixTransformation {
     private val times: LongArray
     private val boxes: FloatArray
     private val size: Size
+    private val source: Size
     private val matrix = Matrix()
 
     init {
         val src = clip.track.bufferedReader().use { JSONObject(it.readLine()).getJSONArray("source") }
+        source = Size(src.getInt(0),src.getInt(1))
         val w = src.getInt(0) / 3 * 2
         val h = src.getInt(1) / 3 * 2
         val side = minOf(w, h)
@@ -51,19 +46,23 @@ private class Path(clip: Clip, square: Boolean) : MatrixTransformation {
         } finally {
             input.release()
         }
-        boxes = FloatArray(times.size * 4)
-        check(Native.path(clip.track.path, size.width, size.height, times, boxes)) { "Invalid tracking data" }
+        boxes = FloatArray(times.size * 5)
+        check(Native.path(clip.track.path, size.width, size.height, times, boxes, options)) { "Invalid tracking data" }
     }
 
     override fun configure(inputWidth: Int, inputHeight: Int) = size
     override fun getMatrix(presentationTimeUs: Long): Matrix {
         val found = times.binarySearch(presentationTimeUs)
         val index = if (found >= 0) found else (-found - 1).coerceIn(0, times.lastIndex)
-        val i = index * 4
+        val i = index * 5
         val w = boxes[i+2]
         val h = boxes[i+3]
         matrix.setTranslate(1f - 2*boxes[i] - w, 2*boxes[i+1] + h - 1f)
-        matrix.postScale(1f/w, 1f/h)
+        // Media3 uses y-up normalized device coordinates. Rotate in pixels
+        // around the sampling center, then normalize to the output crop.
+        matrix.postScale(source.width.toFloat(),source.height.toFloat())
+        matrix.postRotate(Math.toDegrees(boxes[i+4].toDouble()).toFloat())
+        matrix.postScale(1f/(w*source.width),1f/(h*source.height))
         return matrix
     }
 }
@@ -75,11 +74,11 @@ internal class Export(private val context: Context) {
     private var cancelled = false
     private var temp: File? = null
 
-    fun start(clip: Clip, square: Boolean, done: (Throwable?) -> Unit) {
+    fun start(clip: Clip, square: Boolean, options: Int, done: (Throwable?) -> Unit) {
         val staging = File(clip.dir, "render-${System.nanoTime()}.tmp.mp4")
         temp = staging
         thread(name = "kt-path") {
-            val path = runCatching { Path(clip, square) }
+            val path = runCatching { ExportPath(clip, square, options) }
             main.post {
                 if (cancelled) return@post
                 runCatching {

@@ -25,7 +25,10 @@ internal fun Button.highlight(active: Boolean, stop: Boolean = false) {
 }
 
 /** Only one player and audio stream are active. Switching preserves the time in the clip. */
-internal fun Activity.showComparison(original: Uri, follow: Uri, dismiss: () -> Unit) {
+internal fun Activity.showPlayback(
+    videos: List<Pair<Int, Uri>>,
+    dismiss: () -> Unit
+): Dialog {
     val dialog = Dialog(this, android.R.style.Theme_Material_NoActionBar_Fullscreen)
     val layout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -42,15 +45,20 @@ internal fun Activity.showComparison(original: Uri, follow: Uri, dismiss: () -> 
         highlight(false)
         choices.addView(this)
     }
-    val before = button(R.string.original)
-    val after = button(R.string.reframed)
+    val versions = videos.map { (label, _) -> button(label) }
+    val controls = MediaController(this)
+    video.setMediaController(controls)
+    video.setOnErrorListener { _, _, _ ->
+        Toast.makeText(this, R.string.playback_error, Toast.LENGTH_SHORT).show()
+        true
+    }
     var current: Uri? = null
     fun play(uri: Uri) {
         if (current == uri) return
         val position = video.currentPosition.coerceAtLeast(0)
         current = uri
-        before.highlight(uri == original)
-        after.highlight(uri == follow)
+        controls.hide()
+        versions.forEachIndexed { index, button -> button.highlight(videos[index].second == uri) }
         video.setOnPreparedListener {
             it.isLooping = true
             if (position > 0) it.seekTo(position.toLong(), MediaPlayer.SEEK_CLOSEST)
@@ -58,15 +66,18 @@ internal fun Activity.showComparison(original: Uri, follow: Uri, dismiss: () -> 
         }
         video.setVideoURI(uri)
     }
-    before.setOnClickListener { play(original) }
-    after.setOnClickListener { play(follow) }
+    versions.forEachIndexed { index, button ->
+        button.setOnClickListener { play(videos[index].second) }
+    }
     button(R.string.back).setOnClickListener { dialog.dismiss() }
     layout.addView(choices)
     dialog.setContentView(layout)
     dialog.setOnDismissListener {
+        controls.hide()
         video.stopPlayback()
         dismiss()
     }
     dialog.show()
-    play(follow)
+    play(videos.last().second)
+    return dialog
 }

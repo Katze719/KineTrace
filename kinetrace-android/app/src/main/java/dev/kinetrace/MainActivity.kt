@@ -2,6 +2,7 @@ package dev.kinetrace
 
 import android.Manifest.permission.*
 import android.app.*
+import android.content.Intent
 import android.content.pm.PackageManager.PERMISSION_GRANTED
 import android.graphics.*
 import android.hardware.camera2.CameraCharacteristics as Key
@@ -23,7 +24,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private val worker = HandlerThread("kt-analysis").apply { start() }
     private val handler = Handler(worker.looper)
     private val posted = AtomicBoolean()
-    private val folder by lazy { File(getExternalFilesDir(null), "KineTrace").apply { mkdirs() } }
+    private val folder by lazy { recordingsFolder() }
     private lateinit var texture: TextureView
     private lateinit var overlay: Overlay
     private lateinit var stage: FrameLayout
@@ -32,14 +33,17 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var modeHint: TextView
     private lateinit var clearTarget: Button
     private lateinit var record: Button
-    private lateinit var render: Button
-    private lateinit var compare: Button
     private lateinit var library: Button
     private lateinit var demo: Button
-    private var comparing = false
+    private var player: Dialog? = null
     private var benchmarking = false
     private var canRecord = false
     private lateinit var square: CheckBox
+    private lateinit var stabilization: Button
+    private lateinit var settings: Stabilization
+    private val orientation = Matrix()
+    private val previewMatrix = Matrix()
+    private var transformed = false
     private var active = false
     private var ready = false
     private var recording = false
@@ -47,7 +51,6 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var busy = false
     private var lastHint = -1
     private var lastSecond = -1L
-    private var clip: Clip? = null
     private var export: Export? = null
     private var opened: SurfaceTexture? = null
 
@@ -55,13 +58,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var handle = 0L
     private var recorder: Recorder? = null
     private var current: Clip? = null
-    private var pending: FloatArray? = null
+    private var pending: Prompt? = null
+    private var masks: MaskWorker? = null
     private var rotation = 0
     private var size = Size(0,0)
     private var thermal = 0
     private var lastThermal = 0L
-    private val result = FloatArray(12)
-    private val displayFrame = FloatArray(12)
+    private val result = FloatArray(19)
+    private val displayFrame = FloatArray(19)
     private var started = 0L
     private var lastImage = 0L
     private var test: DeviceRun? = null
@@ -69,6 +73,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private val timedStop = Runnable {
         val run = test
         if (run?.preview == true && handle != 0L) {
+            masks?.report()
             val ok = Native.measurements(handle,File(filesDir,"tracking.csv").path)
             run.report(if (ok) "measurements saved" else "no tracking data")
             test = null
@@ -81,6 +86,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
+        settings = Stabilization.load(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val root = LinearLayout(this).apply {
             setBackgroundColor(0xff0c151d.toInt())
@@ -114,7 +120,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setText(R.string.demo)
             textSize = 13f
             setPadding(0,0,0,0)
-            setOnClickListener { compare(null) }
+            setOnClickListener { play(null) }
         }
         title.addView(demo,LinearLayout.LayoutParams(dp(58),dp(40)))
         status = TextView(this).apply {
@@ -132,12 +138,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setPadding(0,0,dp(4),0)
             setOnCheckedChangeListener { _, video ->
                 this@MainActivity.overlay.showCrop = video
-                if (video && clip==null) {
-                    clip = clips().let { all -> all.firstOrNull { it.rendered(false).isFile } ?: all.firstOrNull() }
-                }
+                lastHint = -1
                 handler.post {
                     if (handle!=0L) Native.preview(handle,!video,false)
                 }
+                configureFraming()
                 updateButtons()
                 if (video && BuildConfig.SOUND && !allowed(RECORD_AUDIO))
                     requestPermissions(arrayOf(RECORD_AUDIO),2)
@@ -160,6 +165,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         clearTarget = button(R.string.stop_tracking) {
             handler.post {
                 pending = null
+                masks?.clear()
                 if (handle!=0L) Native.clearTarget(handle)
             }
         }
@@ -169,40 +175,53 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             updateButtons()
             if (recording) handler.post { finishClip(true) } else handler.post { beginClip() }
         }
+        stabilization = button(R.string.stabilization) {
+            showStabilization(settings) {
+                settings = it
+                lastHint = -1
+                configureFraming()
+                updateButtons()
+            }
+        }
         square = CheckBox(this).apply {
             setText(R.string.square)
-            setOnCheckedChangeListener { _, checked ->
-                handler.post { if (handle!=0L) Native.format(handle,checked) }
+            setOnCheckedChangeListener { _, _ ->
+                configureFraming()
                 updateButtons()
             }
         }
         menu.addView(square,LinearLayout.LayoutParams(-1,dp(40)))
-        render = button(R.string.export_video) { clip?.let { render(it) } }
-        compare = button(R.string.compare) { clip?.let { compare(it) } }
         library = button(R.string.recordings) {
-            val clips = clips()
-            AlertDialog.Builder(this).setTitle(R.string.recordings).setItems(clips.map {
-                android.text.format.DateFormat.format("yyyy-MM-dd  HH:mm:ss", it.dir.lastModified())
-            }.toTypedArray()) { _, i ->
-                clip = clips[i]
-                updateButtons()
-            }.show()
+            startActivity(Intent(this,RecordingsActivity::class.java))
         }
         setContentView(root)
         updateButtons()
         if (!allowed(CAMERA)) requestPermissions(arrayOf(CAMERA),1)
     }
 
-    private fun clips() = folder.listFiles().orEmpty().filter { it.isDirectory }
-        .map { Clip(it) }.filter { it.track.isFile && it.original.isFile }.sortedByDescending { it.dir.name }
+    private fun configureFraming() {
+        val options = settings.options
+        val isSquare = square.isChecked
+        val locked = videoMode.isChecked && settings.locksStart
+        overlay.isEnabled = !locked
+        if (locked) selected = false
+        handler.post {
+            if (locked) {
+                pending = null
+                masks?.clear()
+                if (handle!=0L) Native.clearTarget(handle)
+            }
+            if (handle!=0L) Native.format(handle,isSquare,options)
+        }
+    }
 
     private fun updateButtons() {
         val video = videoMode.isChecked
         modeHint.visibility = if (video) View.GONE else View.VISIBLE
-        for (control in listOf(record, square, render, compare, library))
+        for (control in listOf(record, stabilization, square))
             control.visibility = if (video) View.VISIBLE else View.GONE
         record.setText(if (recording) R.string.stop_recording else R.string.record)
-        record.isEnabled = video && !busy && (recording || (ready && selected && canRecord))
+        record.isEnabled = video && !busy && (recording || (ready && (selected || !settings.needsSubject) && canRecord))
         val free = !recording && !busy
         clearTarget.visibility = if (!video && ready && lastHint>0 && !benchmarking) View.VISIBLE else View.GONE
         clearTarget.highlight(false)
@@ -210,11 +229,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         demo.isEnabled = free && !benchmarking
         demo.highlight(false)
         record.highlight(true,recording)
+        stabilization.isEnabled = video && free
+        stabilization.highlight(false)
         square.isEnabled = video && free
-        render.isEnabled = video && free && clip!=null
-        library.isEnabled = render.isEnabled
-        compare.isEnabled = render.isEnabled && clip?.rendered(square.isChecked)?.isFile == true
-        for (button in listOf(render,compare,library)) button.highlight(false)
+        library.isEnabled = free && !benchmarking
+        library.highlight(false)
     }
 
     private fun message(e: Throwable) {
@@ -235,6 +254,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     override fun onPause() {
         active = false
+        player?.dismiss()
         disconnect()
         super.onPause()
     }
@@ -269,6 +289,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             handler.removeCallbacks(timedStop)
             autoSelect = 0
             if (recorder!=null) finishClip(false)
+            masks?.close()
+            masks = null
             if (handle!=0L) Native.close(handle)
             handle = 0
             pending = null
@@ -279,11 +301,12 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun connect() {
         val surface = texture.surfaceTexture ?: return
-        if (!active || comparing || !allowed(CAMERA) || opened!=null) return
+        if (!active || player!=null || !allowed(CAMERA) || opened!=null) return
         opened = surface
         val displayDegrees = texture.display.rotation * 90
         val isSquare = square.isChecked
         val video = videoMode.isChecked
+        val options = settings.options
         handler.post {
             try {
                 test = DeviceRun.consume(this)
@@ -312,7 +335,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 // Equal aspect ratio, no digital stabilization or zoom. Same active sensor field.
                 for (v in videos) {
                     val analyses = ys.filter { it.width*v.height==it.height*v.width && it.width<=1280 }
-                        .sortedBy { abs(it.width-640) }
+                        .sortedWith(compareBy<Size> { it.width < 480 }.thenBy { abs(it.width-640) })
                     surface.setDefaultBufferSize(v.width,v.height)
                     val target = Surface(surface)
                     try {
@@ -327,7 +350,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 check(handle!=0L) { getString(R.string.unsupported_streams) }
                 val measure = !video && test?.preview == true
                 check(Native.preview(handle,!video,measure))
-                Native.format(handle,isSquare)
+                Native.format(handle,isSquare,options)
+                val analysis = checkNotNull(analysisSize)
+                val divisor = if (analysis.width >= 960) 2 else 1
+                val aw = (if (rotation%180==0) analysis.width else analysis.height)/divisor
+                val ah = (if (rotation%180==0) analysis.height else analysis.width)/divisor
+                masks = MaskWorker(applicationContext, handler, aw, ah, test) { time, id, mask ->
+                    handle != 0L && Native.refine(handle,time,id,mask.box,mask.quality,mask.foreground)
+                }
                 val ratio = if (rotation%180==0) size.width.toFloat()/size.height else size.height.toFloat()/size.width
                 // SurfaceTexture already applies the sensor-to-natural-display transform.
                 val angle = -displayDegrees
@@ -336,10 +366,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     val w = min(stage.width,(stage.height*ratio).roundToInt())
                     val h = min(stage.height,(w/ratio).roundToInt())
                     for (view in listOf(texture,overlay)) view.layoutParams = FrameLayout.LayoutParams(w,h,Gravity.CENTER)
-                    texture.setTransform(Matrix().apply {
+                    orientation.reset()
+                    orientation.apply {
                         if (angle%180!=0) setScale(h.toFloat()/w,w.toFloat()/h,w/2f,h/2f)
                         postRotate(angle.toFloat(),w/2f,h/2f)
-                    })
+                    }
+                    transformed = false
+                    texture.clipBounds = null
+                    texture.setTransform(orientation)
                     overlay.realtime = realtime
                     canRecord = size in encodable
                     benchmarking = measure
@@ -374,11 +408,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }
             if (test?.preview==true && autoSelect>0 && now>=autoSelect) {
                 if (pending==null && result[8]!=1f)
-                    pending=floatArrayOf(.35f,.30f,.30f,.40f)
+                    pending=Prompt(floatArrayOf(.35f,.30f,.30f,.40f),.5f,.5f,false)
                 autoSelect=0
             }
             val inputTime = SystemClock.elapsedRealtimeNanos()
-            val stamp = Native.poll(handle,pending,thermal,result)
+            val pixels = masks?.acquire(now,pending,thermal)
+            val stamp = Native.poll(handle,pending?.box,thermal,result,pixels)
+            masks?.submit(pixels,stamp,pending,result,thermal,now)
             if (stamp>0) {
                 if (test!=null && pending!=null) test?.report("selection state=${result[8].toInt()}")
                 pending = null
@@ -391,12 +427,24 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     }
                 }
                 if (posted.compareAndSet(false,true)) {
+                    val mask = masks?.shape
+                    val selecting = masks?.selecting
+                    val uncertain = masks?.uncertain == true
                     result.copyInto(displayFrame)
                     val elapsed = (now-started)/1000
                     runOnUiThread {
                         if (active && ready) {
-                            overlay.show(displayFrame,stamp,inputTime)
-                            val state = displayFrame[8].toInt()
+                            val stabilized = videoMode.isChecked && settings.live &&
+                                (!settings.needsSubject || displayFrame[8]!=0f)
+                            overlay.frameView(displayFrame,stabilized,square.isChecked)
+                            if (stabilized || transformed) {
+                                previewMatrix.setConcat(overlay.viewport,orientation)
+                                texture.clipBounds = overlay.bounds
+                                texture.setTransform(previewMatrix)
+                                transformed = stabilized
+                            }
+                            overlay.show(displayFrame,stamp,inputTime,mask,selecting,uncertain)
+                            val state = if (selecting!=null) 5 else displayFrame[8].toInt()
                             val ok = state==1 || state==2
                             val refresh = selected!=ok || state!=lastHint
                             selected=ok
@@ -409,7 +457,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                                     2 -> R.string.occluded
                                     3 -> R.string.lost
                                     4 -> R.string.draw_box
-                                    else -> R.string.select_subject
+                                    5 -> R.string.selecting
+                                    else -> when {
+                                        !videoMode.isChecked || settings.needsSubject -> R.string.select_subject
+                                        !settings.locksStart -> R.string.ready_video
+                                        recording -> R.string.start_locked
+                                        else -> R.string.ready_lock
+                                    }
                                 }
                                 status.text = if (recording) {
                                     getString(R.string.recording_status, elapsed, getString(hint))
@@ -479,7 +533,6 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             runOnUiThread {
                 recording = false
                 busy = false
-                clip = dest
                 if (active && (run?.seconds ?: 0) in 1..60) render(dest,run)
                 else if (active && auto && run==null) render(dest)
                 else {
@@ -499,24 +552,23 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         lastHint = -1
         status.setText(R.string.exporting)
         export = Export(this).also {
-            it.start(dest,square.isChecked) { error ->
+            it.start(dest,square.isChecked,settings.options) { error ->
                 busy = false
                 export = null
                 updateButtons()
                 run?.report(if (error==null) "export saved" else "export error ${error.javaClass.simpleName}")
-                if (error!=null) message(error) else if (active) compare(dest)
+                if (error!=null) message(error) else if (active) play(dest)
             }
         }
     }
 
-    private fun compare(dest: Clip?) {
-        comparing = true
+    private fun play(dest: Clip?) {
         disconnect()
         fun sample(id: Int) = Uri.parse("android.resource://$packageName/$id")
         val original = dest?.let { Uri.fromFile(it.original) } ?: sample(R.raw.demo_original)
         val follow = dest?.let { Uri.fromFile(it.rendered(square.isChecked)) } ?: sample(R.raw.demo_follow)
-        showComparison(original,follow) {
-            comparing = false
+        player = showPlayback(listOf(R.string.original to original, R.string.reframed to follow)) {
+            player = null
             if (!isFinishing && !isDestroyed) connect()
         }
     }

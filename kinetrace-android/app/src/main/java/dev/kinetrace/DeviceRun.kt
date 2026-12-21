@@ -11,7 +11,7 @@ import java.io.File
  * One-shot, foreground-only device test. Only the silent debug package reads
  * this private file. No exported intent can request camera capture.
  */
-internal class DeviceRun private constructor(private val context: Context, val seconds: Int, val preview: Boolean) {
+internal class DeviceRun private constructor(private val context: Context, val seconds: Int, val preview: Boolean, val gpu: Boolean?) {
     private val metrics = File(context.filesDir, "device.csv")
     private val log = File(context.filesDir, "run.txt")
     private var next = 0L
@@ -22,12 +22,20 @@ internal class DeviceRun private constructor(private val context: Context, val s
             val request = File(context.filesDir, "duration")
             if (!request.isFile) return null
             val command = request.readText().trim()
-            val preview = command.startsWith("preview ")
-            val seconds = command.removePrefix("preview ").toIntOrNull()
             val fresh = System.currentTimeMillis() - request.lastModified() in 0..60000
-            if (!request.delete() || !fresh || seconds==null || seconds !in 3..1800) return null
-            if (preview && seconds > 60) return null
-            return DeviceRun(context, seconds, preview)
+            if (!request.delete() || !fresh) return null
+            val preview = command.startsWith("preview ")
+            val fields = command.removePrefix("preview ").split(" ")
+            if (fields.size > (if (preview) 2 else 1)) return null
+            val gpu = when (fields.getOrNull(1)) {
+                "gpu" -> true
+                "cpu" -> false
+                null -> null
+                else -> return null
+            }
+            val seconds = fields.first().toIntOrNull() ?: return null
+            if (seconds !in 3..(if (preview) 60 else 1800)) return null
+            return DeviceRun(context, seconds, preview, gpu)
         }
     }
 

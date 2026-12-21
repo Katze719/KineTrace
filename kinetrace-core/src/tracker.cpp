@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <optional>
 #if defined(__ARM_NEON) && !defined(KT_REFERENCE)
 #include <arm_neon.h>
@@ -15,6 +16,168 @@ struct Point {
   Point operator-(Point b) const { return {x - b.x, y - b.y}; }
   Point operator*(float s) const { return {x * s, y * s}; }
   float squared() const { return x * x + y * y; }
+};
+
+// Similarities act in upright pixel coordinates, so angles do not depend
+// on the stream aspect ratio. A followed by B is B.compose(A).
+struct Motion {
+  float a = 1, b = 0;
+  Point offset{};
+  Point linear(Point p) const { return {a * p.x - b * p.y, b * p.x + a * p.y}; }
+  Point apply(Point p) const { return linear(p) + offset; }
+  Motion compose(Motion m) const {
+    return {a * m.a - b * m.b, b * m.a + a * m.b, apply(m.offset)};
+  }
+  Motion inverse() const {
+    const float norm = a * a + b * b;
+    Motion inv{a / norm, -b / norm};
+    inv.offset = inv.linear(offset) * (-1);
+    return inv;
+  }
+  float scale() const { return std::sqrt(a * a + b * b); }
+};
+
+// The enclosing rectangle of a thin object can double in area while it
+// turns. Measure the foreground itself and retain its original orientation.
+struct Footprint {
+  Point origin, cell;
+  std::array<uint8_t, 1024> cells{};
+  std::array<Point, 64> ends{};
+  int count = 0;
+  float area = 0, spread = 0;
+  std::optional<float> axis;
+
+  Footprint() = default;
+  Footprint(Point corner, Point extent, const uint8_t *grid)
+      : origin(corner), cell(extent * (1.f / 32)) {
+    std::copy_n(grid, 1024, cells.begin());
+    Point sum{};
+    float sq = 0, diff = 0, cross = 0;
+    int n = 0;
+    for (int y = 0; y < 32; y++) {
+      int first = 32, last = -1;
+      for (int x = 0; x < 32; x++)
+        if (grid[y * 32 + x]) {
+          first = std::min(first, x);
+          last = x;
+          Point p{x * cell.x, y * cell.y};
+          sum = sum + p;
+          sq += p.squared();
+          diff += p.x * p.x - p.y * p.y;
+          cross += 2 * p.x * p.y;
+          n++;
+        }
+      if (last >= 0) {
+        for (int x : {first, last})
+          ends[count++] =
+              origin + Point{(x + .5f) * cell.x, (y + .5f) * cell.y};
+      }
+    }
+    if (n > 0) {
+      area = n * cell.x * cell.y;
+      diff -= (sum.x * sum.x - sum.y * sum.y) / n;
+      cross -= 2 * sum.x * sum.y / n;
+      // A nearly round silhouette has no dependable major axis.
+      if (std::hypot(diff, cross) > .48f * (sq - sum.squared() / n))
+        axis = .5f * std::atan2(cross, diff);
+      // The trace of the covariance is invariant to in-plane rotation.
+      spread = std::sqrt(std::max(0.f, sq / n - (sum * (1.f / n)).squared()));
+    }
+  }
+
+  std::pair<Point, Point> bounds(Motion m) const {
+    // Only the two extreme occupied cells per row can be extrema after
+    // rotation.
+    Point lo = m.apply(ends[0]), hi = lo;
+    for (int i = 1; i < count; i++) {
+      auto p = m.apply(ends[i]);
+      lo = {std::min(lo.x, p.x), std::min(lo.y, p.y)};
+      hi = {std::max(hi.x, p.x), std::max(hi.y, p.y)};
+    }
+    float a = std::abs(m.a), b = std::abs(m.b);
+    return {(lo + hi) * .5f,
+            hi - lo + Point{a * cell.x + b * cell.y, b * cell.x + a * cell.y}};
+  }
+
+  bool contains(int x, int y, Motion m) const {
+    auto p = Point{float(x), float(y)} - m.offset;
+    auto q =
+        Motion{m.a, -m.b}.linear(p) * (1.f / (m.a * m.a + m.b * m.b)) - origin;
+    if (q.x < 0 || q.y < 0 || q.x >= 32 * cell.x || q.y >= 32 * cell.y)
+      return false;
+    return cells[std::min(31, int(q.y / cell.y)) * 32 +
+                 std::min(31, int(q.x / cell.x))] != 0;
+  }
+};
+
+struct Hybrid {
+  struct Entry {
+    int64_t time = -1;
+    Motion delta;
+  };
+  std::array<Entry, 48> history{};
+  unsigned next = 0;
+  int64_t accepted = -1;
+  Motion pose;
+  Point predicted{};
+  Footprint mask;
+  float referenceArea = 0, referenceSpread = 0;
+  bool video = false;
+  int64_t previousTime = -1;
+  Motion background;
+  float roll = 0;
+  std::optional<float> initialAxis;
+  std::vector<uint8_t> filtered;
+  Hybrid(int w, int h) : filtered(w * h) {}
+  void reset() {
+    next = 0;
+    roll = 0;
+    initialAxis.reset();
+    accepted = -1;
+    pose = {};
+    predicted = {};
+  }
+  void push(int64_t time, Motion change) {
+    history[next++ % history.size()] = {time, change};
+    pose = change.compose(pose);
+    roll += std::atan2(change.b, change.a);
+  }
+  std::optional<Motion> since(int64_t time) const {
+    if (!next || time < 0 || time <= accepted ||
+        history[(next - 1) % history.size()].time - time > 800000)
+      return {};
+    Motion m;
+    for (unsigned i = 0; i < std::min<size_t>(next, history.size()); ++i) {
+      auto &e = history[(next - i - 1) % history.size()];
+      if (e.time == time)
+        return m;
+      m = m.compose(e.delta);
+    }
+    return {};
+  }
+  KtView enhance(KtView v) {
+    // Limit gain in shadows and average sensor noise before lifting contrast.
+    int n = 0, sum = 0;
+    for (int y = 0; y < v.height; y += 16)
+      for (int x = 0; x < v.width; x += 16) {
+        sum += at(v, x, y);
+        n++;
+      }
+    if (sum >= n * 96)
+      return v;
+    int gain = std::min(512, 96 * 256 / std::max(1, sum / n));
+    for (int y = 0; y < v.height; y++) {
+      auto dst = filtered.data() + y * v.width;
+      auto row = v.data + y * v.row;
+      auto below = y + 1 < v.height ? row + v.row : row;
+      for (int x = 0; x < v.width; x++) {
+        int i = x * v.pixel, j = x + 1 < v.width ? i + v.pixel : i;
+        int smoothed = (2 * row[i] + row[j] + below[i] + 2) >> 2;
+        dst[x] = std::min(255, smoothed * gain >> 8);
+      }
+    }
+    return {filtered.data(), v.width, v.height, v.width, 1};
+  }
 };
 
 struct Pyramid {
@@ -207,23 +370,30 @@ constexpr int capacity = 32;
 struct Features {
   std::array<Point, capacity> points;
   int count = 0;
-  void detect(KtView v, Point center, Point size, int limit) {
+  void detect(KtView v, Point center, Point size, int limit,
+              const Hybrid *hybrid = nullptr, int sampling = 2) {
     count = 0;
+    const int stride =
+        hybrid ? std::clamp(int(std::sqrt(size.x * size.y / 2400)), 2, 6)
+               : sampling;
     // Best minimum-eigenvalue corner per cell gives spatial coverage.
     for (int cy = 0; cy < 4; cy++)
       for (int cx = 0; cx < 8; cx++) {
         if (limit < capacity && cx % 2)
           continue;
         Point best{};
-        float score = 1800;
+        float score = sampling > 2 ? 320.f : 1800.f;
         int x0 = int(center.x + size.x * (cx / 8.f - .5f));
         int y0 = int(center.y + size.y * (cy / 4.f - .5f));
         for (int j = std::max(5, y0);
              j < std::min(v.height - 5, y0 + int(std::ceil(size.y / 4)));
-             j += 2)
+             j += stride)
           for (int i = std::max(5, x0);
                i < std::min(v.width - 5, x0 + int(std::ceil(size.x / 8)));
-               i += 2) {
+               i += stride) {
+            if (hybrid && hybrid->accepted >= 0 &&
+                !hybrid->mask.contains(i, j, hybrid->pose))
+              continue;
             float xx = 0, xy = 0, yy = 0;
             for (int y = j - 1; y <= j + 1; y++)
               for (int x = i - 1; x <= i + 1; x++) {
@@ -251,8 +421,10 @@ struct Features {
       }
   }
   std::optional<Point> displacement(const Pyramid &from, const Pyramid &to,
-                                    Point guess) {
+                                    Point guess, Motion *motion = nullptr,
+                                    Point center = {}) {
     std::array<float, capacity> dx, dy;
+    std::array<Point, capacity> src, disp;
     int n = 0;
     for (int i = 0; i < count; i++) {
       Point p = points[i];
@@ -262,6 +434,10 @@ struct Features {
       auto back = flow(to, from, p + *d, *d * (-1));
       if (!back || (*d + *back).squared() > 1.f)
         continue;
+      if (motion) {
+        src[n] = p;
+        disp[n] = *d;
+      }
       dx[n] = d->x;
       dy[n++] = d->y;
     }
@@ -271,7 +447,155 @@ struct Features {
       std::nth_element(v.begin(), v.begin() + n / 2, v.begin() + n);
       return v[n / 2];
     };
-    return Point{median(dx), median(dy)};
+    Point shift{median(dx), median(dy)};
+    if (!motion || n < 4)
+      return shift;
+    // Least squares on forward/backward inliers close to the median flow.
+    Point p{}, d{};
+    int inliers = 0;
+    for (int i = 0; i < n; ++i) {
+      if ((disp[i] - shift).squared() > 36)
+        continue;
+      p = p + src[i];
+      d = d + disp[i];
+      ++inliers;
+    }
+    if (inliers < 4)
+      return shift;
+    p = p * (1.f / inliers);
+    d = d * (1.f / inliers);
+    float norm = 0, dot = 0, cross = 0;
+    for (int i = 0; i < n; ++i) {
+      if ((disp[i] - shift).squared() > 36)
+        continue;
+      auto u = src[i] - p, v = disp[i] - d;
+      norm += u.squared();
+      dot += u.x * v.x + u.y * v.y;
+      cross += u.x * v.y - u.y * v.x;
+    }
+    if (norm < 100)
+      return shift;
+    Motion fit{1 + dot / norm, cross / norm};
+    if (fit.scale() < .88f || fit.scale() > 1.14f || std::abs(fit.b) > .16f)
+      return shift;
+    *motion = fit;
+    return d + fit.linear(center - p) - (center - p);
+  }
+};
+
+// Estimate background motion independently of the selected object. Use
+// spatially distributed corners and a deterministic two-point consensus
+// fit. A moving foreground patch must not drive the camera roll estimate.
+std::optional<Motion> sceneMotion(const Pyramid &from, const Pyramid &to,
+                                  Point object, Point size, int quality,
+                                  const Motion *prediction = nullptr) {
+  auto v = from.view[0];
+  Point center{v.width * .5f, v.height * .5f};
+  Features grid;
+  grid.detect(v, center, center * 2, quality >= 2 ? 16 : capacity, nullptr,
+              std::max(5, v.width / 90));
+  std::array<Point, capacity> src, dst;
+  int n = 0;
+  for (int i = 0; i < grid.count; i++) {
+    auto p = grid.points[i];
+    if (std::abs(p.x - object.x) < size.x * .56f &&
+        std::abs(p.y - object.y) < size.y * .56f)
+      continue;
+    auto q = p - center;
+    auto d = flow(from, to, p, prediction ? prediction->apply(q) - q : Point{});
+    if (!d)
+      continue;
+    auto back = flow(to, from, p + *d, *d * (-1));
+    if (!back || (*back + *d).squared() > 1.5f)
+      continue;
+    src[n] = p - center;
+    dst[n] = src[n] + *d;
+    n++;
+  }
+  if (n < 4)
+    return {};
+  const float separation = std::min(v.width, v.height) * .25f;
+  Motion best;
+  int support = 0;
+  for (int i = 0; i < n; ++i)
+    for (int j = 0; j < i; ++j) {
+      auto p = src[i] - src[j], q = dst[i] - dst[j];
+      float den = p.squared();
+      if (den < separation * separation)
+        continue;
+      Motion m{(p.x * q.x + p.y * q.y) / den, (p.x * q.y - p.y * q.x) / den};
+      if (prediction) {
+        if (m.scale() < .45f || m.scale() > 2.2f ||
+            std::hypot(m.a - prediction->a, m.b - prediction->b) > .15f)
+          continue;
+      } else if (m.a < .90f || m.a > 1.10f || std::abs(m.b) > .16f)
+        continue;
+      m.offset = dst[i] - m.linear(src[i]);
+      int inliers = 0;
+      for (int k = 0; k < n; k++)
+        inliers += (m.apply(src[k]) - dst[k]).squared() < 3.f;
+      if (inliers > support) {
+        best = m;
+        support = inliers;
+      }
+    }
+  if (support < std::max(4, (n + 1) / 2))
+    return {};
+  Point a{}, b{};
+  for (int i = 0; i < n; i++)
+    if ((best.apply(src[i]) - dst[i]).squared() < 3.f) {
+      a = a + src[i];
+      b = b + dst[i];
+    }
+  a = a * (1.f / support);
+  b = b * (1.f / support);
+  float den = 0, dot = 0, cross = 0;
+  for (int i = 0; i < n; i++)
+    if ((best.apply(src[i]) - dst[i]).squared() < 3.f) {
+      auto u = src[i] - a, r = dst[i] - b;
+      den += u.squared();
+      dot += u.x * r.x + u.y * r.y;
+      cross += u.x * r.y - u.y * r.x;
+    }
+  if (den < separation * separation)
+    return {};
+  Motion result{dot / den, cross / den};
+  result.offset = b - result.linear(a);
+  return result;
+}
+
+// A sparse match to the original view removes accumulated flow drift.
+// Only the in-memory luma pyramid survives between frames. Corrections
+// are emitted as increments so saved tracks keep the same motion format.
+struct StartFrame {
+  Pyramid first;
+  Motion pose;
+  unsigned frames = 0;
+  StartFrame(int w, int h) : first(w, h) {}
+  Motion update(const Pyramid &current, Motion delta, int quality) {
+    if (frames++ == 0) {
+      first.fill(current.view[0]);
+      return {};
+    }
+    Motion predicted = delta.compose(pose);
+    if (predicted.scale() < .25f || predicted.scale() > 4.f ||
+        predicted.offset.squared() >
+            2.f * (first.view[0].width * first.view[0].width +
+                   first.view[0].height * first.view[0].height)) {
+      predicted = pose;
+      delta = {};
+    }
+    if (frames % (4u << quality) == 0) {
+      auto measured = sceneMotion(first, current, {}, {}, quality, &predicted);
+      // Avoid snapping to a similar feature in a different part of the image.
+      if (measured &&
+          (measured->offset - predicted.offset).squared() < 16.f * 16.f) {
+        predicted = *measured;
+        delta = predicted.compose(pose.inverse());
+      }
+    }
+    pose = predicted;
+    return delta;
   }
 };
 
@@ -306,6 +630,23 @@ struct Anchor {
     return result;
   }
 
+  float correlation(KtView v, Point center, Motion rotation = {}) const {
+    float x = 0, y = 0, xx = 0, yy = 0, xy = 0;
+    for (int i = 0; i < side * side; i++) {
+      auto p = center + rotation.linear(offsets[i]);
+      float a = values[i], b = edge(v, int(p.x), int(p.y));
+      x += a;
+      y += b;
+      xx += a * a;
+      yy += b * b;
+      xy += a * b;
+    }
+    constexpr float n = side * side;
+    float vx = xx - x * x / n, vy = yy - y * y / n;
+    if (vx < n * 9 || vy < n * 9)
+      return 0;
+    return (xy - x * y / n) / std::sqrt(vx * vy);
+  }
   float score(KtView v, Point center, const Rows *coarse = nullptr) const {
     const int step = coarse ? 4 : 1;
 #ifdef KT_REFERENCE
@@ -353,7 +694,104 @@ struct KtTracker {
   Axis x, y;
   Point center{}, size{};
   Features features;
-  Anchor anchor;
+  Anchor anchor, recent;
+  Motion recentMotion;
+  std::unique_ptr<Hybrid> hybrid;
+  std::unique_ptr<StartFrame> start;
+  float matchAt(KtView src, Point p, Motion change = {}) const {
+    if (!hybrid)
+      return anchor.score(src, p);
+    return std::max(anchor.correlation(src, p),
+                    recent.correlation(src, p, change.compose(recentMotion)) *
+                        .98f);
+  }
+  Point background(Point guess) {
+    Features grid;
+    for (int j = 1; j <= 3; j++)
+      for (int i = 1; i <= 5; i++) {
+        Point p{w * i / 6.f, h * j / 4.f};
+        if (std::abs(p.x - center.x) > size.x * .6f ||
+            std::abs(p.y - center.y) > size.y * .6f)
+          grid.points[grid.count++] = p;
+      }
+    return grid.displacement(previous, current, {}).value_or(guess);
+  }
+  bool refine(int64_t time, KtBox b, float quality, const uint8_t *region) {
+    if (!hybrid || !state || !region || !(quality >= .45f && quality <= 1) ||
+        !(b.x >= 0 && b.y >= 0 && b.w * w >= 5 && b.h * h >= 5 &&
+          b.x + b.w <= 1.001f && b.y + b.h <= 1.001f && b.w * b.h < .93f))
+      return false;
+    auto transform = hybrid->since(time);
+    if (!transform)
+      return false;
+    Footprint candidate({b.x * w, b.y * h}, {b.w * w, b.h * h}, region);
+    if (candidate.count == 0 || candidate.area < 12 || candidate.spread < 1)
+      return false;
+    auto [p, extent] = candidate.bounds(*transform);
+    if (!(p.x >= 0 && p.y >= 0 && p.x < w && p.y < h && extent.x <= w * 1.25f &&
+          extent.y <= h * 1.25f))
+      return false;
+    const bool first = hybrid->accepted < 0;
+    const bool recovering = state != 1;
+    float area = candidate.area, spread = candidate.spread;
+    if (!first) {
+      // Compare both masks at the same sensor time. Reject an isolated
+      // detail even when the network is confident about that detail.
+      const float scale = transform->scale() / hybrid->pose.scale();
+      const float ratio = area * scale * scale / hybrid->mask.area;
+      const float expectedArea = hybrid->referenceArea / (scale * scale);
+      const float expectedSpread = hybrid->referenceSpread / scale;
+      // Preserve a slowly decaying reference across a succession of
+      // smaller results. A real zoom changes the flow scale as well.
+      if (area < expectedArea * .56f && spread < expectedSpread * .74f)
+        return false;
+      area = std::max(area, expectedArea * .96f);
+      spread = std::max(spread, expectedSpread * .98f);
+      float limit = std::max(w * (recovering ? .32f : .10f),
+                             std::sqrt(size.squared()) * .65f);
+      if (ratio < .30f || ratio > 3.5f ||
+          (p - center).squared() > limit * limit ||
+          (recovering && quality < .62f))
+        return false;
+    }
+    // A mask refresh resets its local transform. Keep the unwrapped
+    // orientation across refreshes and correct sparse-flow drift modulo pi.
+    if (candidate.axis) {
+      auto angle = *candidate.axis + std::atan2(transform->b, transform->a);
+      if (!hybrid->initialAxis)
+        hybrid->initialAxis = angle - hybrid->roll;
+      else {
+        const float error = std::remainder(
+            angle - *hybrid->initialAxis - hybrid->roll, 3.14159265f);
+        if (std::abs(error) < .85f)
+          hybrid->roll += error * .65f;
+      }
+    }
+    hybrid->pose = *transform;
+    hybrid->predicted = {};
+    hybrid->accepted = time;
+    hybrid->mask = candidate;
+    hybrid->referenceArea = area;
+    hybrid->referenceSpread = spread;
+    size = {std::min(extent.x, float(w)), std::min(extent.y, float(h))};
+    center = bound(p);
+    if (first || recovering) {
+      x = {center.x};
+      y = {center.y};
+    }
+    auto src = previous.view[0];
+    // Include a narrow rim so a low-texture object still has trackable edges.
+    recent.capture(src, center, size + Point{6, 6});
+    recentMotion = {};
+    if (first)
+      anchor = recent;
+    features.detect(src, center, size, capacity, hybrid.get());
+    confidence = quality;
+    last = hybrid->history[(hybrid->next - 1) % hybrid->history.size()].time;
+    state = 1;
+    reused = 0;
+    return true;
+  }
   int64_t last = 0;
   int state = 0, frames = 0;
   float confidence = 0;
@@ -373,6 +811,10 @@ struct KtTracker {
     y = {center.y};
     last = time;
     anchor.capture(src, center, size);
+    if (hybrid) {
+      recent = anchor;
+      recentMotion = {};
+    }
     features.detect(src, center, size, capacity);
     state = features.count >= 3 && anchor.contrast >= 8 ? 1 : 4;
     confidence = state == 1 ? 1 : 0;
@@ -381,17 +823,20 @@ struct KtTracker {
   std::optional<Point> search(KtView src, Point expected, float dt,
                               int quality) {
     int radius = int(std::min(w * .25f, 8 + w * .35f * dt));
+    if (hybrid)
+      radius = std::min(radius, 64);
     if (quality >= 2)
       radius = std::min(radius, 36);
     int stride = std::clamp(int(std::min(size.x, size.y) / 10), 2, 5);
     float best = 0;
     Point candidate = expected;
     for (int j = -radius; j <= radius; j += stride) {
-      const auto rows =
-          anchor.rows(src, bound(expected + Point{0, float(j)}).y);
+      const auto rows = (hybrid ? recent : anchor)
+                            .rows(src, bound(expected + Point{0, float(j)}).y);
       for (int i = -radius; i <= radius; i += stride) {
         Point q = bound(expected + Point{float(i), float(j)});
-        float value = anchor.score(src, q, &rows) -
+        float value = (hybrid ? recent.score(src, q, &rows)
+                              : anchor.score(src, q, &rows)) -
                       .08f * (i * i + j * j) / (radius * radius);
         if (value > best) {
           best = value;
@@ -406,7 +851,7 @@ struct KtTracker {
     for (int j = -stride; j <= stride; j++)
       for (int i = -stride; i <= stride; i++) {
         Point q = bound(candidate + Point{float(i), float(j)});
-        float value = anchor.score(src, q);
+        float value = matchAt(src, q);
         if (value > best) {
           best = value;
           refined = q;
@@ -437,12 +882,22 @@ struct KtTracker {
     return true;
   }
   KtResult step(KtView src, int64_t time, const KtBox *tap, int quality) {
-    if (!tap && !state)
+    const bool video = hybrid && hybrid->video;
+    if (!tap && !state && !video)
       return {};
-    if (stationary && !tap && quiet(src, time)) {
-      float match = anchor.score(src, center);
+    if (hybrid) {
+      if (tap)
+        hybrid->reset();
+      src = hybrid->enhance(src);
+    }
+    Motion change;
+    Point old = center;
+    if (stationary && !video && !tap && quiet(src, time)) {
+      float match = matchAt(src, center);
       if (match >= .75f) {
         ++reused;
+        if (hybrid)
+          hybrid->push(time, {});
         Point p = bound({x.p, y.p});
         return {{(p.x - size.x / 2) / w, (p.y - size.y / 2) / h, size.x / w,
                  size.y / h},
@@ -455,6 +910,23 @@ struct KtTracker {
     reused = 0;
     current.fill(src);
     src = current.view[0];
+    if (video) {
+      auto elapsed = time - hybrid->previousTime;
+      hybrid->background =
+          hybrid->previousTime >= 0 && elapsed > 0 && elapsed < 250000
+              ? sceneMotion(previous, current, center,
+                            state == 1 ? size : Point{}, quality)
+                    .value_or(Motion{})
+              : Motion{};
+      if (start)
+        hybrid->background =
+            start->update(current, hybrid->background, quality);
+      hybrid->previousTime = time;
+      if (!tap && !state) {
+        std::swap(previous, current);
+        return {};
+      }
+    }
     float dt = std::max(0.f, float(time - last) / 1e6f);
     Point velocity{x.v, y.v};
     if (tap)
@@ -463,21 +935,47 @@ struct KtTracker {
       frames++;
       std::optional<Point> measured;
       if (state == 1 && dt <= .25f) {
-        auto d = features.displacement(previous, current, velocity * dt);
+        auto d = features.displacement(previous, current, velocity * dt,
+                                       hybrid ? &change : nullptr, center);
         if (d &&
             (*d - velocity * dt).squared() < std::pow(4 + dt * w * .9f, 2)) {
           auto q = bound(center + *d);
-          if (anchor.score(src, q) > .56f)
+          if (matchAt(src, q, change) > .56f)
             measured = q;
         }
       }
-      if (!measured && (state == 1 || frames % (1 + quality) == 0))
-        measured = search(src, bound(center + velocity * std::min(dt, .55f)),
-                          dt, quality);
+      if (!measured && (state == 1 || frames % (1 + quality) == 0)) {
+        change = {};
+        auto guess = velocity * std::min(dt, .55f);
+        if (hybrid && state == 1 && quality < 2)
+          guess = video ? hybrid->background.offset : background(guess);
+        measured = search(src, bound(center + guess), dt, quality);
+      }
       if (measured) {
         Point delta = *measured - center;
         center = *measured;
-        confidence = anchor.score(src, center);
+        confidence = matchAt(src, center, change);
+        if (hybrid) {
+          change.offset = center - change.linear(old + hybrid->predicted);
+          if (hybrid->accepted >= 0) {
+            auto [position, extent] =
+                hybrid->mask.bounds(change.compose(hybrid->pose));
+            size = extent;
+            center = position;
+          } else
+            size = size * change.scale();
+          size = {std::clamp(size.x, 8.f, float(w)),
+                  std::clamp(size.y, 8.f, float(h))};
+          center = bound(center);
+          // Compare features in the orientation at the last reliable update.
+          recentMotion = change.compose(recentMotion);
+          recentMotion.offset = {};
+          if ((frames % 5 == 0 && anchor.correlation(src, center) > .8f) ||
+              recentMotion.scale() > 2 || recentMotion.scale() < .5f) {
+            recent.capture(src, center, size + Point{6, 6});
+            recentMotion = {};
+          }
+        }
         if (dt > .25f) {
           x = {center.x};
           y = {center.y};
@@ -485,11 +983,17 @@ struct KtTracker {
           x.update(center.x, dt);
           y.update(center.y, dt);
         }
+        if (hybrid) {
+          hybrid->predicted = {};
+          hybrid->push(time, change);
+        }
         if (state != 1 || frames % (4 << quality) == 0)
-          features.detect(src, center, size, quality == 2 ? 16 : capacity);
+          features.detect(src, center, size, quality == 2 ? 16 : capacity,
+                          hybrid.get());
         else
           for (int i = 0; i < features.count; i++)
-            features.points[i] = features.points[i] + delta;
+            features.points[i] = hybrid ? change.apply(features.points[i])
+                                        : features.points[i] + delta;
         state = 1;
         last = time;
       } else {
@@ -497,8 +1001,19 @@ struct KtTracker {
         confidence = 0;
       }
     }
-    std::swap(previous, current);
     float t = state == 2 || state == 3 ? std::min(dt, .25f) : 0;
+    if (hybrid && (tap || state != 1)) {
+      // Predicted frames share the camera filter's decaying velocity.
+      // Account for their displacement exactly once on reacquisition.
+      auto predicted = velocity * (t * (1 - 2 * t));
+      change = {};
+      if (!tap)
+        change.offset =
+            center + predicted - change.linear(old + hybrid->predicted);
+      hybrid->predicted = predicted;
+      hybrid->push(time, change);
+    }
+    std::swap(previous, current);
     Point p = bound(Point{x.p, y.p} + Point{x.v, y.v} * (t * (1 - 2 * t)));
     float decay = 1 - 4 * t;
     return {{(p.x - size.x / 2) / w, (p.y - size.y / 2) / h, size.x / w,
@@ -519,9 +1034,62 @@ KtTracker *kt_create(int w, int h) {
     return nullptr;
   }
 }
+void kt_hybrid(KtTracker *t) {
+  if (t) {
+    try {
+      t->hybrid = std::make_unique<Hybrid>(t->w, t->h);
+    } catch (const std::bad_alloc &) {
+      // Retain the original tracker when additional buffers are unavailable.
+    }
+  }
+}
+int kt_refine(KtTracker *t, int64_t time, const KtBox *box, float quality,
+              const uint8_t *region) {
+  return t && box && t->refine(time, *box, quality, region);
+}
+void kt_video_motion(KtTracker *t, int mode) {
+  if (!t || !t->hybrid)
+    return;
+  auto &h = *t->hybrid;
+  h.video = mode != 0;
+  if (mode == 2) {
+    if (t->start) {
+      t->start->frames = 0;
+      t->start->pose = {};
+    } else {
+      try {
+        t->start = std::make_unique<StartFrame>(t->w, t->h);
+      } catch (const std::bad_alloc &) { /* Use consecutive flow only. */
+      }
+    }
+  } else
+    t->start.reset();
+  h.previousTime = -1;
+  h.background = {};
+}
+void kt_read_motion(const KtTracker *t, float *out) {
+  std::fill_n(out, 5, 0.f);
+  if (!t || !t->hybrid || !t->hybrid->video)
+    return;
+  auto m = t->hybrid->background;
+  out[0] = m.offset.x / t->w;
+  out[1] = m.offset.y / t->h;
+  out[2] = std::atan2(m.b, m.a);
+  out[3] = std::log(m.scale());
+  out[4] = t->hybrid->roll;
+}
+void kt_pose(const KtTracker *t, float *out) {
+  auto m = t && t->hybrid ? t->hybrid->pose : Motion{};
+  out[0] = m.a;
+  out[1] = m.b;
+  out[2] = m.offset.x;
+  out[3] = m.offset.y;
+}
 void kt_destroy(KtTracker *t) { delete t; }
 void kt_clear_target(KtTracker *t) {
   if (t) {
+    if (t->hybrid)
+      t->hybrid->reset();
     t->state = 0;
     t->reused = 0;
   }
