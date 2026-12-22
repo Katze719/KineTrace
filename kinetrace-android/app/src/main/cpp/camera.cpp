@@ -26,7 +26,7 @@ bool live_preview(Live *, bool, bool);
 bool live_measurements(Live *, const char *);
 void live_format(Live *, bool, uint32_t);
 bool live_frame(Live *, const uint8_t *, size_t, size_t, size_t, int64_t,
-                int64_t, const float *, int, float *);
+                int64_t, const float *, int, float *, KtDebugFrame *);
 bool live_save(Live *, const char *, int64_t, int64_t);
 bool path_compute(const char *, uint32_t, uint32_t, const int64_t *, float *,
                   size_t, uint32_t);
@@ -243,11 +243,10 @@ static bool plane(AImage *image, int i, int w, int h, KtView &v) {
   return kt::readable(v, len);
 }
 
-KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
-                                                    jlong ptr, jfloatArray tap,
-                                                    jint thermal,
-                                                    jfloatArray result,
-                                                    jobject rgba) {
+KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
+    JNIEnv *env, jobject, jlong ptr, jfloatArray tap, jint thermal,
+    jfloatArray result, jobject rgba, jint stage, jobject luma, jint stride,
+    jfloatArray stats) {
   auto &e = *engine(ptr);
   AImage *raw = nullptr;
   if (!e.capture ||
@@ -278,6 +277,21 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
   }
   if (tap)
     env->GetFloatArrayRegion(tap, 0, 4, box);
+  KtDebugFrame frame;
+  KtDebugFrame *debug = nullptr;
+  if (luma && stats && stage >= KT_INPUT && stage <= KT_FLOW) {
+    const int w = e.rotation % 180 ? y.height : y.width;
+    const int h = e.rotation % 180 ? y.width : y.height;
+    if (stride >= w &&
+        env->GetDirectBufferCapacity(luma) >= int64_t(stride) * h &&
+        env->GetArrayLength(stats) >= 4 + int(std::size(frame.tracks))) {
+      frame.stage = static_cast<KtDebugStage>(stage);
+      frame.stride = stride;
+      frame.luma = static_cast<uint8_t *>(env->GetDirectBufferAddress(luma));
+      if (frame.luma)
+        debug = &frame;
+    }
+  }
   timespec now{};
   clock_gettime(CLOCK_BOOTTIME, &now);
   int64_t age = e.realtime
@@ -286,12 +300,21 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(JNIEnv *env, jobject,
   ATrace_setCounter("analysis frame", e.id++);
   ATrace_setCounter("sensor us", stamp / 1000);
   ATrace_beginSection("Y / tracking / crop");
-  bool ok = live_frame(
-      e.live, y.data, (y.height - 1) * y.row + (y.width - 1) * y.pixel + 1,
-      y.row, y.pixel, stamp / 1000, age, tap ? box : nullptr, thermal, out);
+  bool ok = live_frame(e.live, y.data,
+                       (y.height - 1) * y.row + (y.width - 1) * y.pixel + 1,
+                       y.row, y.pixel, stamp / 1000, age, tap ? box : nullptr,
+                       thermal, out, debug);
   ATrace_endSection();
   if (!ok)
     return 0;
+  if (debug) {
+    const float header[] = {frame.gain_q8 / 256.f,
+                            frame.reused ? -1.f : float(frame.count), frame.vx,
+                            frame.vy};
+    env->SetFloatArrayRegion(stats, 0, 4, header);
+    if (frame.count)
+      env->SetFloatArrayRegion(stats, 4, 4 * frame.count, frame.tracks);
+  }
   env->SetFloatArrayRegion(result, 0, 19, out);
   return stamp;
 }

@@ -43,6 +43,7 @@ internal class MaskWorker(
 
     // Worker thread only.
     private val renderer = MaskRenderer()
+    @Volatile var keepBinary = false
     // Mali-G77 on the Nord 2 needs over six seconds to compile the GPU graph.
     private var gpu = run?.gpu ?: (Build.HARDWARE != "mt6893" && Build.SUPPORTED_ABIS.first() != "x86_64")
     private var model: EdgeModel? = null
@@ -147,7 +148,7 @@ internal class MaskWorker(
         var output: MaskShape? = null
         if (frame.prompt != null) lastPrompt = frame.prompt
         model!!.track(frame.pixels,width,height,time,frame.prompt) { box, score, iou, w, h, mask ->
-            if (w == width && h == height) output = renderer.render(box,score,iou,w,h,mask)
+            if (w == width && h == height) output = renderer.render(box,score,iou,w,h,mask,keepBinary)
         }
         return output
     }

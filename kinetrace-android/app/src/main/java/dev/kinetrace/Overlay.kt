@@ -16,6 +16,7 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
     private var drag: RectF? = null
     private val data = FloatArray(19)
     private var shape: MaskShape? = null
+    private var debug: DebugPreview? = null
     private var selecting: Prompt? = null
     private var uncertain = false
     private val tint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -59,7 +60,15 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
         }
     private var inputTime = 0L
 
-    fun show(frame: FloatArray, stamp: Long, input: Long, mask: MaskShape?, pending: Prompt?, weak: Boolean) {
+    fun clearDebug() {
+        debug = null
+        shape = null
+        invalidate()
+    }
+
+    fun show(frame: FloatArray, stamp: Long, input: Long, mask: MaskShape?, pending: Prompt?,
+             weak: Boolean, preview: DebugPreview?) {
+        debug = preview
         shape = mask
         selecting = pending
         uncertain = weak
@@ -123,6 +132,11 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
             fun rect(x: Float, y: Float, w: Float, h: Float, color: Int) {
                 paint.color = color
                 canvas.drawRect(x*width,y*height,(x+w)*width,(y+h)*height,paint)
+            }
+            debug?.let {
+                it.draw(canvas,width,height,data,shape,locked = !isEnabled)
+                drag?.let { r -> rect(r.left,r.top,r.width(),r.height(),Color.CYAN) }
+                return
             }
             if (showCrop && !stabilized) {
                 canvas.save()

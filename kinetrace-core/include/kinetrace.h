@@ -40,6 +40,22 @@ int kt_reused(const KtTracker *tracker);
 // the track.
 KtResult kt_step(KtTracker *tracker, KtView y, int64_t time_us,
                  const KtBox *selection, int quality);
+// Optional observation of a single step. All storage is caller-owned.
+// The output plane is upright, one byte per pixel, with stride >= width.
+typedef enum { KT_INPUT = 1, KT_DENOISED, KT_ENHANCED, KT_FLOW } KtDebugStage;
+typedef struct {
+  KtDebugStage stage;
+  uint8_t *luma;
+  int stride;
+  int gain_q8;  // zero when low-light processing was bypassed
+  int reused;   // no new flow measurement for a stationary frame
+  float vx, vy; // filtered velocity in frame fractions per second
+  int count;
+  float tracks[32 * 4]; // normalized x0, y0, x1, y1 after round-trip checks
+} KtDebugFrame;
+KtResult kt_step_debug(KtTracker *tracker, KtView y, int64_t time_us,
+                       const KtBox *selection, int quality,
+                       KtDebugFrame *debug);
 void kt_resize(KtView src, uint8_t *out, int width, int height);
 void kt_difference(KtView first, KtView second, uint8_t *out,
                    uint8_t threshold);

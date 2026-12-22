@@ -26,11 +26,45 @@ void planes() {
   }
 }
 
+void debugPlanes() {
+  constexpr int w = 32, h = 24;
+  auto t = kt_create(w, h);
+  kt_hybrid(t);
+  std::array<uint8_t, 2 * w * h> input;
+  std::array<uint8_t, (w + 4) * h> output;
+  input.fill(40);
+  input[2] = 80;
+  input[2 * w] = 60;
+  output.fill(255);
+  KtView v{input.data(), w, h, w * 2, 2};
+  KtDebugFrame debug{};
+  debug.luma = output.data();
+  debug.stride = w + 4;
+  int64_t time = 0;
+  auto capture = [&](KtDebugStage stage) {
+    debug.stage = stage;
+    auto r = kt_step_debug(t, v, ++time, nullptr, 0, &debug);
+    assert(r.state == 0 && output[w] == 255);
+    return output[0];
+  };
+  assert(capture(KT_INPUT) == 40);
+  assert(capture(KT_DENOISED) == 55);
+  assert(capture(KT_ENHANCED) == 110 && debug.gain_q8 == 512);
+  input.fill(96);
+  input[2] = 180;
+  assert(capture(KT_DENOISED) == 96 && debug.gain_q8 == 0);
+  assert(capture(KT_ENHANCED) == 96 && output[1] == 180);
+  kt_destroy(t);
+}
+
 void rotationAndScale() {
   constexpr int w = 240, h = 160;
   auto t = kt_create(w, h);
   kt_hybrid(t);
-  std::array<uint8_t, w * h> gray;
+  std::array<uint8_t, w * h> gray, pixels;
+  KtDebugFrame debug{KT_FLOW, pixels.data(), w};
+  auto baseline = kt_create(w, h);
+  kt_hybrid(baseline);
   KtView v{gray.data(), w, h, w, 1};
   KtBox box{.3f, .25f, .4f, .5f};
   for (int n = 0; n < 4; n++) {
@@ -43,8 +77,15 @@ void rotationAndScale() {
         gray[j * w + i] =
             uint8_t(124 + 52 * std::sin(x * .48f) + 48 * std::cos(y * .55f));
       }
-    assert(kt_step(t, v, 1 + n * 33333, n ? nullptr : &box, 0).state == 1);
+    auto expected = kt_step(baseline, v, 1 + n * 33333, n ? nullptr : &box, 0);
+    auto actual =
+        kt_step_debug(t, v, 1 + n * 33333, n ? nullptr : &box, 0, &debug);
+    assert(actual.state == 1 && actual.state == expected.state);
+    assert(actual.box.x == expected.box.x && actual.box.y == expected.box.y);
+    assert(debug.vx == expected.vx && debug.vy == expected.vy);
+    assert(n == 0 ? debug.count == 0 : debug.count >= 3 && debug.count <= 32);
   }
+  kt_destroy(baseline);
   std::array<uint8_t, 1024> region;
   region.fill(1);
   assert(kt_refine(t, 1, &box, .9f, region.data()));
@@ -87,6 +128,7 @@ void rejectPartialMask() {
 }
 
 int main() {
+  debugPlanes();
   rejectPartialMask();
   rotationAndScale();
   planes();

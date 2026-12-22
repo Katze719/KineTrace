@@ -1,5 +1,20 @@
 <resources>
     <string name="app_name">KineTrace</string>
+    <string name="debug_view">Debug view</string>
+    <string name="debug_normal">Normal camera</string>
+    <string name="debug_input">Downsampled luma (Y)</string>
+    <string name="debug_denoise">Noise reduction</string>
+    <string name="debug_brightness">Brightness correction</string>
+    <string name="debug_flow">Optical flow</string>
+    <string name="debug_kalman">Kalman filter</string>
+    <string name="debug_mask">Segmentation mask</string>
+    <string name="debug_bypass">Bypassed · mean Y ≥ 96</string>
+    <string name="debug_gain">Gain %1$.2f×</string>
+    <string name="debug_points">Last update · %1$d vectors</string>
+    <string name="debug_velocity">Box + 0.1 s velocity vector</string>
+    <string name="debug_mask_empty">Select a subject in a camera or luma view.</string>
+    <string name="debug_mask_wait">Waiting for a mask…</string>
+    <string name="debug_locked">Turn off “Lock start frame” to track a subject.</string>
     <string name="demo">Demo</string>
     <string name="tutorial">Watch the KineTrace tutorial</string>
     <string name="chapter_title">%1$d / %2$d   ·   %3$s</string>

@@ -266,6 +266,7 @@ pub unsafe extern "C" fn live_frame(
     tap: *const Rect,
     thermal: i32,
     out: &mut [f32; 18],
+    debug: *mut c_void,
 ) -> bool {
     let start = Instant::now();
     let raw = unsafe { std::slice::from_raw_parts(data, len) };
@@ -302,7 +303,8 @@ pub unsafe extern "C" fn live_frame(
         ATrace_endSection();
         ATrace_beginSection(c"tracker".as_ptr());
     }
-    let step = |t: &mut Tracker| t.step(plane, strides, pts, live.id, selection, quality);
+    let step =
+        |t: &mut Tracker| t.step_frame((plane, strides), pts, live.id, selection, quality, debug);
     let mut additional_ns = 0;
     let detection = if let Some(cmp) = live.comparison.as_mut() {
         let timed = |tracker: &mut Tracker| {

@@ -5,14 +5,15 @@ import android.graphics.RectF
 import java.nio.ByteBuffer
 
 internal class MaskShape(val bitmap: Bitmap, val box: FloatArray, val quality: Float,
-                         val foreground: ByteArray)
+                         val foreground: ByteArray, val binary: Bitmap? = null)
 
 // Convert the SDK-owned RGBA image before closing it. The resulting alpha
 // bitmap can be tinted in the preview without touching the camera surface.
 internal class MaskRenderer {
     private var bytes = ByteArray(0)
     private var alpha = ByteArray(0)
-    fun render(bounds: RectF, score: Float, quality: Float, w: Int, h: Int, mask: ByteBuffer): MaskShape? {
+    fun render(bounds: RectF, score: Float, quality: Float, w: Int, h: Int, mask: ByteBuffer,
+               keepBinary: Boolean = false): MaskShape? {
         if (!(score > 0 && quality >= .45f) || bounds.isEmpty || mask.remaining() != w*h*4) return null
         val b = RectF(bounds)
         if (!b.intersect(0f,0f,1f,1f) || b.width()*b.height() > .93f) return null
@@ -46,6 +47,11 @@ internal class MaskRenderer {
             if (inside(x,y)) region[i] = 1
         }
         bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(alpha))
-        return MaskShape(bitmap,floatArrayOf(b.left,b.top,b.width(),b.height()), quality,region)
+        val binary = if (keepBinary) Bitmap.createBitmap(w,h,Bitmap.Config.ALPHA_8).apply {
+            for (y in 0 until h) for (x in 0 until w)
+                alpha[y*stride+x] = if (inside(x,y)) -1 else 0
+            copyPixelsFromBuffer(ByteBuffer.wrap(alpha))
+        } else null
+        return MaskShape(bitmap,floatArrayOf(b.left,b.top,b.width(),b.height()), quality,region,binary)
     }
 }

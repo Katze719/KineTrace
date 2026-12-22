@@ -155,7 +155,7 @@ struct Hybrid {
     }
     return {};
   }
-  KtView enhance(KtView v) {
+  KtView enhance(KtView v, KtDebugFrame *debug) {
     // Limit gain in shadows and average sensor noise before lifting contrast.
     int n = 0, sum = 0;
     for (int y = 0; y < v.height; y += 16)
@@ -166,13 +166,20 @@ struct Hybrid {
     if (sum >= n * 96)
       return v;
     int gain = std::min(512, 96 * 256 / std::max(1, sum / n));
+    if (debug)
+      debug->gain_q8 = gain;
     for (int y = 0; y < v.height; y++) {
       auto dst = filtered.data() + y * v.width;
+      auto noise = debug && debug->stage == KT_DENOISED
+                       ? debug->luma + y * debug->stride
+                       : nullptr;
       auto row = v.data + y * v.row;
       auto below = y + 1 < v.height ? row + v.row : row;
       for (int x = 0; x < v.width; x++) {
         int i = x * v.pixel, j = x + 1 < v.width ? i + v.pixel : i;
         int smoothed = (2 * row[i] + row[j] + below[i] + 2) >> 2;
+        if (noise)
+          noise[x] = smoothed;
         dst[x] = std::min(255, smoothed * gain >> 8);
       }
     }
@@ -367,6 +374,16 @@ struct Axis {
 };
 
 constexpr int capacity = 32;
+void observeFlow(KtDebugFrame *debug, Point p, Point d, KtView v) {
+  if (!debug || debug->stage != KT_FLOW || debug->count >= capacity)
+    return;
+  auto line = debug->tracks + 4 * debug->count++;
+  line[0] = p.x / v.width;
+  line[1] = p.y / v.height;
+  line[2] = (p.x + d.x) / v.width;
+  line[3] = (p.y + d.y) / v.height;
+}
+
 struct Features {
   std::array<Point, capacity> points;
   int count = 0;
@@ -422,7 +439,8 @@ struct Features {
   }
   std::optional<Point> displacement(const Pyramid &from, const Pyramid &to,
                                     Point guess, Motion *motion = nullptr,
-                                    Point center = {}) {
+                                    Point center = {},
+                                    KtDebugFrame *debug = nullptr) {
     std::array<float, capacity> dx, dy;
     std::array<Point, capacity> src, disp;
     int n = 0;
@@ -434,6 +452,7 @@ struct Features {
       auto back = flow(to, from, p + *d, *d * (-1));
       if (!back || (*d + *back).squared() > 1.f)
         continue;
+      observeFlow(debug, p, *d, from.view[0]);
       if (motion) {
         src[n] = p;
         disp[n] = *d;
@@ -488,7 +507,8 @@ struct Features {
 // fit. A moving foreground patch must not drive the camera roll estimate.
 std::optional<Motion> sceneMotion(const Pyramid &from, const Pyramid &to,
                                   Point object, Point size, int quality,
-                                  const Motion *prediction = nullptr) {
+                                  const Motion *prediction = nullptr,
+                                  KtDebugFrame *debug = nullptr) {
   auto v = from.view[0];
   Point center{v.width * .5f, v.height * .5f};
   Features grid;
@@ -508,6 +528,7 @@ std::optional<Motion> sceneMotion(const Pyramid &from, const Pyramid &to,
     auto back = flow(to, from, p + *d, *d * (-1));
     if (!back || (*back + *d).squared() > 1.5f)
       continue;
+    observeFlow(debug, p, *d, v);
     src[n] = p - center;
     dst[n] = src[n] + *d;
     n++;
@@ -881,21 +902,41 @@ struct KtTracker {
     }
     return true;
   }
-  KtResult step(KtView src, int64_t time, const KtBox *tap, int quality) {
+  KtResult step(KtView src, int64_t time, const KtBox *tap, int quality,
+                KtDebugFrame *debug) {
     const bool video = hybrid && hybrid->video;
-    if (!tap && !state && !video)
+    const bool idle = !tap && !state && !video;
+    if (idle && !debug)
       return {};
+    const auto input = src;
     if (hybrid) {
       if (tap)
         hybrid->reset();
-      src = hybrid->enhance(src);
+      src = hybrid->enhance(src, debug);
     }
+    // Denoising and gain share a loop. The intermediate bytes were captured
+    // there only when requested. A bypass carries the input through unchanged.
+    if (debug && !(debug->stage == KT_DENOISED && debug->gain_q8)) {
+      auto v = debug->stage == KT_INPUT ? input : src;
+      for (int j = 0; j < h; ++j) {
+        auto row = debug->luma + debug->stride * j;
+        if (v.pixel == 1)
+          std::memcpy(row, v.data + v.row * j, w);
+        else
+          for (int i = 0; i < w; ++i)
+            row[i] = at(v, i, j);
+      }
+    }
+    if (idle)
+      return {};
     Motion change;
     Point old = center;
     if (stationary && !video && !tap && quiet(src, time)) {
       float match = matchAt(src, center);
       if (match >= .75f) {
         ++reused;
+        if (debug)
+          debug->reused = 1;
         if (hybrid)
           hybrid->push(time, {});
         Point p = bound({x.p, y.p});
@@ -915,7 +956,8 @@ struct KtTracker {
       hybrid->background =
           hybrid->previousTime >= 0 && elapsed > 0 && elapsed < 250000
               ? sceneMotion(previous, current, center,
-                            state == 1 ? size : Point{}, quality)
+                            state == 1 ? size : Point{}, quality, nullptr,
+                            state || tap ? nullptr : debug)
                     .value_or(Motion{})
               : Motion{};
       if (start)
@@ -935,8 +977,9 @@ struct KtTracker {
       frames++;
       std::optional<Point> measured;
       if (state == 1 && dt <= .25f) {
-        auto d = features.displacement(previous, current, velocity * dt,
-                                       hybrid ? &change : nullptr, center);
+        auto d =
+            features.displacement(previous, current, velocity * dt,
+                                  hybrid ? &change : nullptr, center, debug);
         if (d &&
             (*d - velocity * dt).squared() < std::pow(4 + dt * w * .9f, 2)) {
           auto q = bound(center + *d);
@@ -1101,11 +1144,26 @@ void kt_stationary_mode(KtTracker *t, int enabled) {
 int kt_reused(const KtTracker *t) { return t && t->reused > 0; }
 KtResult kt_step(KtTracker *t, KtView v, int64_t pts, const KtBox *tap,
                  int quality) {
+  return kt_step_debug(t, v, pts, tap, quality, nullptr);
+}
+KtResult kt_step_debug(KtTracker *t, KtView v, int64_t pts, const KtBox *tap,
+                       int quality, KtDebugFrame *debug) {
+  if (debug) {
+    debug->gain_q8 = debug->count = debug->reused = 0;
+    debug->vx = debug->vy = 0;
+    if (!debug->luma || debug->stride < v.width)
+      debug = nullptr;
+  }
   if (!t || !v.data || v.width != t->w || v.height != t->h || v.pixel < 1 ||
       v.row < (int64_t(v.width) - 1) * v.pixel + 1 || pts < 0)
     return {};
   if (tap && (!std::isfinite(tap->x) || !std::isfinite(tap->y) ||
               !std::isfinite(tap->w) || !std::isfinite(tap->h)))
     return {};
-  return t->step(v, pts, tap, std::clamp(quality, 0, 2));
+  auto result = t->step(v, pts, tap, std::clamp(quality, 0, 2), debug);
+  if (debug) {
+    debug->vx = result.vx;
+    debug->vy = result.vy;
+  }
+  return result;
 }

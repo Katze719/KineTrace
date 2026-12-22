@@ -111,12 +111,13 @@ struct Detection {
 unsafe extern "C" {
     fn kt_create(w: i32, h: i32) -> *mut c_void;
     fn kt_destroy(tracker: *mut c_void);
-    fn kt_step(
+    fn kt_step_debug(
         tracker: *mut c_void,
         view: View,
         time: i64,
         tap: *const Rect,
         quality: i32,
+        debug: *mut c_void,
     ) -> Detection;
 }
 
@@ -151,6 +152,25 @@ impl Tracker {
         selection: Option<Tap>,
         quality: u8,
     ) -> Result<Sample> {
+        self.step_frame(
+            (plane, strides),
+            pts_us,
+            frame_id,
+            selection,
+            quality,
+            std::ptr::null_mut(),
+        )
+    }
+
+    fn step_frame(
+        &mut self,
+        (plane, strides): (&[u8], [usize; 2]),
+        pts_us: i64,
+        frame_id: u64,
+        selection: Option<Tap>,
+        quality: u8,
+        debug: *mut c_void,
+    ) -> Result<Sample> {
         let [w, h] = self.size;
         let [row, pixel] = strides;
         ensure!(
@@ -176,14 +196,15 @@ impl Tracker {
             row: row as i32,
             pixel: pixel as i32,
         };
-        // Both plane and optional selection live until the synchronous C call returns.
+        // The camera bridge owns the optional debug output for this call only.
         let det = unsafe {
-            kt_step(
+            kt_step_debug(
                 self.inner.as_ptr(),
                 view,
                 pts_us,
                 selection.as_ref().map_or(std::ptr::null(), |t| &t.box_xywh),
                 quality.into(),
+                debug,
             )
         };
         self.last = pts_us;

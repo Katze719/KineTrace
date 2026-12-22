@@ -27,6 +27,8 @@ class MaskBenchmark : Instrumentation() {
             report.appendLine("Recording versions and isolated deletion passed")
             checkStabilization(ctx)
             report.appendLine("Rotation and preview mapping passed")
+            checkDebugPreview(ctx)
+            report.appendLine("Single-stage debug previews passed")
             val start = SystemClock.elapsedRealtime()
             EdgeModel(ctx, gpu).use { model ->
                 report.appendLine("load ${SystemClock.elapsedRealtime()-start} ms")
