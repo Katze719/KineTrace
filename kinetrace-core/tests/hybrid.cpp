@@ -1,5 +1,6 @@
 #include "kinetrace.h"
 #include "yuv.hpp"
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -26,34 +27,77 @@ void planes() {
   }
 }
 
+void colorRows() {
+  // Compare fast paths to the general (rotated) code with non-vector tails,
+  // padded rows and both full-size and 4:2:0 chroma.
+  constexpr int w = 70, h = 18;
+  std::array<uint8_t, (w + 5) * h> y;
+  std::array<uint8_t, (2 * w + 5) * h> u, v;
+  for (size_t i = 0; i < y.size(); ++i)
+    y[i] = uint8_t(i * 19);
+  for (size_t i = 0; i < u.size(); ++i) {
+    u[i] = uint8_t(i * 137);
+    v[i] = uint8_t(i * 17);
+  }
+  std::array<uint8_t, w * h * 4> result, reverse;
+  KtView luma{y.data(), w, h, w + 5, 1};
+  for (int scale : {1, 2}) {
+    for (int stride : {1, 2}) {
+      KtView cb{u.data(), w / scale, h / scale, w / scale * stride + 3, stride};
+      KtView cr{v.data(), w / scale, h / scale, w / scale * stride + 5, stride};
+      kt::rgba(luma, cb, cr, 0, result.data());
+      kt::rgba(luma, cb, cr, 180, reverse.data());
+      for (int i = 0; i < w * h; ++i)
+        for (int c = 0; c < 4; ++c)
+          assert(result[4 * i + c] == reverse[4 * (w * h - 1 - i) + c]);
+    }
+  }
+}
+
 void debugPlanes() {
-  constexpr int w = 32, h = 24;
+  // Exercise vectorized rows, their scalar tails and both clamped edges.
+  constexpr int w = 67, h = 25;
   auto t = kt_create(w, h);
   kt_hybrid(t);
-  std::array<uint8_t, 2 * w * h> input;
+  std::array<uint8_t, (2 * w + 3) * h> input;
   std::array<uint8_t, (w + 4) * h> output;
-  input.fill(40);
-  input[2] = 80;
-  input[2 * w] = 60;
-  output.fill(255);
-  KtView v{input.data(), w, h, w * 2, 2};
-  KtDebugFrame debug{};
-  debug.luma = output.data();
-  debug.stride = w + 4;
   int64_t time = 0;
-  auto capture = [&](KtDebugStage stage) {
-    debug.stage = stage;
-    auto r = kt_step_debug(t, v, ++time, nullptr, 0, &debug);
-    assert(r.state == 0 && output[w] == 255);
-    return output[0];
-  };
-  assert(capture(KT_INPUT) == 40);
-  assert(capture(KT_DENOISED) == 55);
-  assert(capture(KT_ENHANCED) == 110 && debug.gain_q8 == 512);
-  input.fill(96);
-  input[2] = 180;
-  assert(capture(KT_DENOISED) == 96 && debug.gain_q8 == 0);
-  assert(capture(KT_ENHANCED) == 96 && output[1] == 180);
+  for (int pixel : {1, 2}) {
+    int row = w * pixel + (pixel == 1 ? 0 : 3);
+    KtView v{input.data(), w, h, row, pixel};
+    auto at = [&](int x, int y) -> uint8_t & {
+      return input[y * row + x * pixel];
+    };
+    for (int light : {40, 75, 96}) {
+      input.fill(255);
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          at(x, y) = (x % 16 || y % 16) ? (x * 23 + y * 17) % 256 : light;
+      const int gain = light == 96 ? 0 : std::min(512, 96 * 256 / light);
+      for (auto stage : {KT_INPUT, KT_DENOISED, KT_ENHANCED}) {
+        output.fill(255);
+        KtDebugFrame debug{stage, output.data(), w + 4};
+        auto r = kt_step_debug(t, v, ++time, nullptr, 0, &debug);
+        assert(r.state == 0);
+        if (stage != KT_INPUT)
+          assert(debug.gain_q8 == gain);
+        for (int y = 0; y < h; ++y) {
+          for (int x = 0; x < w; ++x) {
+            int value = at(x, y);
+            if (gain && stage != KT_INPUT) {
+              value = (2 * value + at(std::min(x + 1, w - 1), y) +
+                       at(x, std::min(y + 1, h - 1)) + 2) /
+                      4;
+              if (stage == KT_ENHANCED)
+                value = std::min(255, value * gain / 256);
+            }
+            assert(output[y * debug.stride + x] == value);
+          }
+          assert(output[y * debug.stride + w] == 255);
+        }
+      }
+    }
+  }
   kt_destroy(t);
 }
 
@@ -128,6 +172,7 @@ void rejectPartialMask() {
 }
 
 int main() {
+  colorRows();
   debugPlanes();
   rejectPartialMask();
   rotationAndScale();

@@ -66,3 +66,10 @@ internal class DeviceRun private constructor(private val context: Context, val s
             "${result[8].toInt()},${result[9]},${result[10].toInt()},${result[11]}\n")
     }
 }
+
+// Perfetto slices only. No timing buffers or string formatting on normal frames.
+internal inline fun <T> trace(name: String, work: () -> T): T {
+    if (!android.os.Trace.isEnabled()) return work()
+    android.os.Trace.beginSection(name)
+    return try { work() } finally { android.os.Trace.endSection() }
+}

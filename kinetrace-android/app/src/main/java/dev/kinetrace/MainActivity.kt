@@ -16,14 +16,13 @@ import android.view.*
 import android.widget.*
 import androidx.media3.common.util.UnstableApi
 import java.io.File
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.*
 
 @UnstableApi
 class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private val worker = HandlerThread("kt-analysis").apply { start() }
     private val handler = Handler(worker.looper)
-    private val posted = AtomicBoolean()
+    private val frames = PreviewFrames()
     private val folder by lazy { recordingsFolder() }
     private lateinit var texture: TextureView
     private lateinit var overlay: Overlay
@@ -71,7 +70,6 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var thermal = 0
     private var lastThermal = 0L
     private val result = FloatArray(19)
-    private val displayFrame = FloatArray(19)
     private var started = 0L
     private var lastImage = 0L
     private var test: DeviceRun? = null
@@ -351,6 +349,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         overlay.clearDebug()
         updateButtons()
         handler.post {
+            handler.removeCallbacks(waitForImage)
             handler.removeCallbacks(poll)
             handler.removeCallbacks(timedStop)
             autoSelect = 0
@@ -385,7 +384,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 val config = props[Key.SCALER_STREAM_CONFIGURATION_MAP]!!
                 rotation = (props[Key.SENSOR_ORIENTATION]!! - displayDegrees + 360) % 360
                 val realtime = props[Key.SENSOR_INFO_TIMESTAMP_SOURCE] == Key.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-                val fps = props[Key.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]!!.minBy {
+                val ranges = props[Key.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES]!!
+                val fps = ranges.minBy {
                     abs(it.upper-30)*100 + abs(it.lower-30)
                 }
                 val previews = config.getOutputSizes(SurfaceTexture::class.java).toSet()
@@ -396,6 +396,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 val videos = previews.filter {
                     it.width<=(if (limitRecording) 1280 else 1920) && it.height<=(if (limitRecording) 720 else 1080)
                 }.sortedWith(compareByDescending<Size> { it in encodable }.thenByDescending { it.width*it.height })
+                var requested = fps
                 var analysisSize: Size? = null
                 val ys = config.getOutputSizes(ImageFormat.YUV_420_888)
                 // Equal aspect ratio, no digital stabilization or zoom. Same active sensor field.
@@ -406,8 +407,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     val target = Surface(surface)
                     try {
                         for (a in analyses) {
+                            requested = previewRate(ranges,fps,
+                                config.getOutputMinFrameDuration(SurfaceTexture::class.java,v),
+                                config.getOutputMinFrameDuration(ImageFormat.YUV_420_888,a))
                             handle = Native.open(id,target,v.width,v.height,a.width,a.height,
-                                rotation,realtime,fps.lower,fps.upper)
+                                rotation,realtime,fps.lower,fps.upper,requested.lower,requested.upper)
                             if (handle!=0L) { analysisSize=a; break }
                         }
                     } finally { target.release() }
@@ -454,9 +458,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                         autoSelect = lastImage+1000
                         handler.postDelayed(timedStop,1000L+test!!.seconds*1000L)
                     }
-                    test?.report("camera=$size rotation=$rotation fps=$fps analysis=$analysisSize")
+                    test?.report("camera=$size rotation=$rotation previewFps=$requested recordingFps=$fps analysis=$analysisSize")
                 }
-                handler.post(poll)
+                handler.post(waitForImage)
             } catch (e: Exception) {
                 test?.report("camera error ${e.javaClass.simpleName}")
                 runOnUiThread { status.setText(R.string.camera_unavailable); message(e) }
@@ -464,10 +468,18 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
     }
 
+    // Give taps and mask corrections queued during the wait a chance to run
+    // before acquiring this frame. Both steps stay on the camera handler.
+    private val waitForImage: Runnable = Runnable {
+        if (handle!=0L) {
+            trace("wait for image") { Native.awaitImage(handle) }
+            handler.post(poll)
+        }
+    }
+
     private val poll: Runnable = object : Runnable {
         override fun run() {
             if (handle==0L) return
-            Native.awaitImage(handle)
             val now = SystemClock.elapsedRealtime()
             if (now-lastThermal>1000) {
                 thermal = getSystemService(PowerManager::class.java).currentThermalStatus
@@ -480,12 +492,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }
             val inputTime = SystemClock.elapsedRealtimeNanos()
             val pixels = masks?.acquire(now,pending,thermal)
-            // Reserve the same display slot for the luma buffer and its pose.
-            // Never overwrite diagnostics still waiting for the UI thread.
-            val publish = !posted.get()
-            val debug = if (publish) debugPreview else null
-            val stamp = Native.poll(handle,pending?.box,thermal,result,pixels,
-                debug?.stage?.nativeCode ?: 0,debug?.pixels,debug?.stride ?: 0,debug?.stats)
+            val stage = debugPreview
+            val publish = frames.canPublish(stage)
+            val debug = if (publish) stage else null
+            val stamp = trace("camera poll") {
+                Native.poll(handle,pending?.box,thermal,result,pixels,
+                    debug?.stage?.nativeCode ?: 0,debug?.pixels,debug?.stride ?: 0,debug?.stats)
+            }
             masks?.submit(pixels,stamp,pending,result,thermal,now)
             if (stamp>0) {
                 if (test!=null && pending!=null) test?.report("selection state=${result[8].toInt()}")
@@ -498,62 +511,60 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                         finishClip(false)
                     }
                 }
-                if (publish && posted.compareAndSet(false,true)) {
-                    val mask = masks?.shape
-                    val selecting = masks?.selecting
-                    val uncertain = masks?.uncertain == true
-                    result.copyInto(displayFrame)
-                    val elapsed = (now-started)/1000
-                    runOnUiThread {
-                        if (active && ready && debug === debugPreview) {
-                            debug?.publish()
-                            val stabilized = debug == null && videoMode.isChecked && settings.live &&
-                                (!settings.needsSubject || displayFrame[8]!=0f)
-                            overlay.frameView(displayFrame,stabilized,square.isChecked)
-                            if (stabilized || transformed) {
-                                previewMatrix.setConcat(overlay.viewport,orientation)
-                                texture.clipBounds = overlay.bounds
-                                texture.setTransform(previewMatrix)
-                                transformed = stabilized
-                            }
-                            overlay.show(displayFrame,stamp,inputTime,mask,selecting,uncertain,debug)
-                            val state = if (selecting!=null) 5 else displayFrame[8].toInt()
-                            val ok = state==1 || state==2
-                            val refresh = selected!=ok || state!=lastHint
-                            selected=ok
-                            val second = if (recording) elapsed else -1L
-                            if (!busy && (state != lastHint || second != lastSecond)) {
-                                lastHint = state
-                                lastSecond = second
-                                val hint = when (state) {
-                                    1 -> R.string.tracking
-                                    2 -> R.string.occluded
-                                    3 -> R.string.lost
-                                    4 -> R.string.draw_box
-                                    5 -> R.string.selecting
-                                    else -> when {
-                                        !videoMode.isChecked || settings.needsSubject ->
-                                            if (detail) R.string.tap_detail_hint else R.string.tap_object_hint
-                                        !settings.locksStart -> R.string.ready_video
-                                        recording -> R.string.start_locked
-                                        else -> R.string.ready_lock
-                                    }
-                                }
-                                status.text = if (recording) {
-                                    getString(R.string.recording_status, elapsed, getString(hint))
-                                } else getString(hint)
-                            }
-                            if (refresh && !busy) updateButtons()
-                        }
-                        posted.set(false)
-                    }
-                }
+                val queued = publish && frames.offer(result,stamp,inputTime,(now-started)/1000,
+                    masks?.shape,masks?.selecting,masks?.uncertain == true,debug)
+                masks?.pace?.preview(queued)
+                if (queued) overlay.postOnAnimation(renderPreview)
             } else if (now-lastImage>4000) {
                 lastImage = now
                 runOnUiThread { status.setText(R.string.no_camera_frames) }
             }
-            handler.post(this)
+            handler.post(waitForImage)
         }
+    }
+
+    private val renderPreview = Runnable {
+        val frame = frames.take()
+        val debug = frame.debug
+        if (!active || !ready || debug !== debugPreview) return@Runnable
+        val displayFrame = frame.pose
+        val stabilized = debug == null && videoMode.isChecked && settings.live &&
+            (!settings.needsSubject || displayFrame[8]!=0f)
+        overlay.frameView(displayFrame,stabilized,square.isChecked)
+        if (stabilized || transformed) {
+            previewMatrix.setConcat(overlay.viewport,orientation)
+            texture.clipBounds = overlay.bounds
+            texture.setTransform(previewMatrix)
+            transformed = stabilized
+        }
+        overlay.show(displayFrame,frame.stamp,frame.inputTime,frame.mask,frame.selecting,frame.uncertain,debug)
+        val state = if (frame.selecting!=null) 5 else displayFrame[8].toInt()
+        val ok = state==1 || state==2
+        val refresh = selected!=ok || state!=lastHint
+        selected=ok
+        val second = if (recording) frame.elapsed else -1L
+        if (!busy && (state != lastHint || second != lastSecond)) {
+            lastHint = state
+            lastSecond = second
+            val hint = when (state) {
+                1 -> R.string.tracking
+                2 -> R.string.occluded
+                3 -> R.string.lost
+                4 -> R.string.draw_box
+                5 -> R.string.selecting
+                else -> when {
+                    !videoMode.isChecked || settings.needsSubject ->
+                        if (detail) R.string.tap_detail_hint else R.string.tap_object_hint
+                    !settings.locksStart -> R.string.ready_video
+                    recording -> R.string.start_locked
+                    else -> R.string.ready_lock
+                }
+            }
+            status.text = if (recording) {
+                getString(R.string.recording_status, frame.elapsed, getString(hint))
+            } else getString(hint)
+        }
+        if (refresh && !busy) updateButtons()
     }
 
     private var nextSpaceCheck = 0L

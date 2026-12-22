@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.Trace
 import java.nio.ByteBuffer
 
 // The camera handler owns the queue, the UI snapshot and the native handle.
@@ -24,6 +25,7 @@ internal class MaskWorker(
     }
     private var waiting: Frame? = null
     private var busy = false
+    val pace = MaskPacer()
     private var next = 0L
     private var generation = 0L
     private var closed = false
@@ -98,7 +100,9 @@ internal class MaskWorker(
 
     fun acquire(now: Long, prompt: Prompt?, thermal: Int): ByteBuffer? {
         if (disabled || closed || thermal >= PowerManager.THERMAL_STATUS_CRITICAL) return null
-        if (prompt == null && (selection == null || now < next || waiting?.prompt != null)) return null
+        // Preserve the exact frame for a new tap. For periodic updates, wait
+        // for the model to be free before converting a fresh camera image.
+        if (prompt == null && (selection == null || now < next || (busy && !needsPrompt))) return null
         return buffers.removeFirstOrNull()
     }
 
@@ -115,15 +119,11 @@ internal class MaskWorker(
             buffers.add(pixels)
             return
         }
-        val interval = when {
-            thermal >= PowerManager.THERMAL_STATUS_SEVERE -> 500L
-            thermal >= PowerManager.THERMAL_STATUS_MODERATE || result[10]>=2 -> 300L
-            result[8] != 1f || uncertain -> 100L
-            else -> 150L
-        }
-        // While inference is busy replace a queued image with a fresher one,
-        // but never overwrite the first frame of a new selection.
-        next = now + if (busy && interval <= 150L) 50L else interval
+        val interval = pace.interval(thermal,result[10])
+        // Keep the average cadence across camera frame boundaries. Do not
+        // catch up on lost time when the device needs to cool down.
+        val base = if (next == 0L || interval >= 150L) now else maxOf(next,now - 33L)
+        next = base + interval
         // After repeated partial masks, give the model the full area still
         // supported by optical flow. Keep the track ID and do not seed from
         // a predicted position or an old selection.
@@ -136,10 +136,7 @@ internal class MaskWorker(
         if (seed != null) retry = false
         val frame = Frame(pixels,stamp,result[12].toLong(),seed,generation,now)
         needsPrompt = false
-        if (!busy) launch(frame) else {
-            waiting?.let { buffers.add(it.pixels) }
-            waiting = frame
-        }
+        if (busy) waiting = frame else launch(frame)
     }
 
     private fun infer(frame: Frame): MaskShape? {
@@ -157,7 +154,7 @@ internal class MaskWorker(
         busy = true
         worker.post {
             val begin = SystemClock.elapsedRealtime()
-            var attempt = runCatching { infer(frame) }
+            var attempt = runCatching { trace("mask inference") { infer(frame) } }
             if (attempt.isFailure && gpu) {
                 runCatching { model?.close() }
                 gpu = false
@@ -166,6 +163,7 @@ internal class MaskWorker(
                 }
             }
             val took = SystemClock.elapsedRealtime()-begin
+            Trace.setCounter("mask ready",frame.stamp/1000)
             val backend = if (gpu) "gpu" else "cpu"
             camera.post deliver@{
                 buffers.add(frame.pixels)
@@ -173,10 +171,14 @@ internal class MaskWorker(
                 if (closed) return@deliver
                 disabled = attempt.isFailure
                 if (generation == frame.generation) {
+                    if (frame.prompt == null) pace.measured(took)
                     val mask = attempt.getOrNull()
-                    val accepted = mask != null && refine(frame.stamp,frame.id,mask)
+                    val accepted = mask != null && trace("mask refine") {
+                        refine(frame.stamp,frame.id,mask)
+                    }
                     val now = SystemClock.elapsedRealtime()
                     if (accepted) {
+                        Trace.setCounter("accepted mask",frame.stamp/1000)
                         shape = mask
                         lastGood = now
                         failures = 0
@@ -197,11 +199,8 @@ internal class MaskWorker(
                 }
                 val nextFrame = waiting
                 waiting = null
-                if (nextFrame != null && !disabled) {
-                    if (nextFrame.prompt == null && SystemClock.elapsedRealtime()-nextFrame.start > 75) {
-                        buffers.add(nextFrame.pixels)
-                        next = 0
-                    } else launch(nextFrame)
+                if (nextFrame != null) {
+                    if (disabled) buffers.add(nextFrame.pixels) else launch(nextFrame)
                 }
             }
         }

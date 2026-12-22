@@ -7,9 +7,9 @@ if(ANDROID_ABI STREQUAL "arm64-v8a")
 else()
     set(TRIPLE x86_64-linux-android)
 endif()
-add_library(kinetrace SHARED camera.cpp "${CORE}/src/image.cpp" "${CORE}/src/tracker.cpp")
+add_library(kinetrace SHARED camera.cpp mask.cpp "${CORE}/src/image.cpp" "${CORE}/src/tracker.cpp")
 target_include_directories(kinetrace PRIVATE "${CORE}/include")
 target_link_options(kinetrace PRIVATE "-Wl,-z,max-page-size=16384")
 target_link_libraries(kinetrace PRIVATE
     "${ROOT}/target/${TRIPLE}/release/libkinetrace_runtime.a"
-    camera2ndk mediandk android log dl)
+    camera2ndk mediandk android jnigraphics log dl)

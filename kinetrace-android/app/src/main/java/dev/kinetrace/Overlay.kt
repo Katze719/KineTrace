@@ -127,6 +127,7 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
         Trace.beginSection("preview overlay")
         try {
             val now = android.os.SystemClock.elapsedRealtimeNanos()
+            Trace.setCounter("overlay camera frame",sensorTime/1000)
             Trace.setCounter("input to overlay us", (now-inputTime)/1000)
             if (realtime && sensorTime <= inputTime) Trace.setCounter("preview age us", (now-sensorTime)/1000)
             fun rect(x: Float, y: Float, w: Float, h: Float, color: Int) {

@@ -22,8 +22,7 @@ internal class TapSegmenter(context: Context) : AutoCloseable {
     private val input = direct(side*side*16).asFloatBuffer()
     private val output = direct(side*side*4).asFloatBuffer()
     private val row = FloatArray(side*4)
-    private val mask = FloatArray(side*side)
-    private val queue = IntArray(mask.size)
+    private val queue = direct(side*side*4).asIntBuffer()
     private var bytes = ByteArray(0)
     private var seed = direct(0)
 
@@ -52,54 +51,12 @@ internal class TapSegmenter(context: Context) : AutoCloseable {
         }
         input.rewind()
         output.rewind()
-        model.run(input,output)
+        trace("MagicTouch") { model.run(input,output) }
         output.rewind()
-        output.get(mask)
-        if (!isolate(x,y)) return null
-
-        // EdgeTAM expects a full-resolution, binary RGBA mask.
         seed.rewind()
-        for (j in 0 until h) {
-            val offset = (2*j+1)*side/(2*h)*side
-            for (i in 0 until w) {
-                val selected = mask[offset+(2*i+1)*side/(2*w)] < 0f
-                seed.putInt(if (selected) -1 else 0xff000000.toInt())
-            }
-        }
-        seed.rewind()
+        val found = trace("isolate tap") { Native.seedMask(output,queue,side,x,y,seed,w,h) }
+        if (!found) return null
         return ByteBufferImageBuilder(seed,w,h,MPImage.IMAGE_FORMAT_RGBA).build()
-    }
-
-    // Keep only the connected foreground under the finger. A second object
-    // elsewhere in the image must not enlarge the track or its crop.
-    private fun isolate(x: Int, y: Int): Boolean {
-        var head = 0
-        var tail = 0
-        fun visit(i: Int) {
-            if (mask[i] >= .5f) {
-                mask[i] = -1f
-                queue[tail++] = i
-            }
-        }
-        visit(y*side+x)
-        var left = x
-        var top = y
-        var right = x
-        var bottom = y
-        while (head<tail) {
-            val pos = queue[head++]
-            val u = pos%side
-            val v = pos/side
-            left = minOf(left,u)
-            right = maxOf(right,u)
-            top = minOf(top,v)
-            bottom = maxOf(bottom,v)
-            if (u>0) visit(pos-1)
-            if (u<side-1) visit(pos+1)
-            if (v>0) visit(pos-side)
-            if (v<side-1) visit(pos+side)
-        }
-        return right-left>=5 && bottom-top>=5 && (right-left)*(bottom-top)<.91f*mask.size
     }
 
     override fun close() = model.close()

@@ -24,6 +24,7 @@ int main() {
   bytes = 0;
   auto t = kt_create(w, h);
   assert(t);
+  kt_hybrid(t);
   auto buffer = bytes;
   KtBox box{.4f, .4f, .2f, .2f};
   KtView src{v.data(), w, h, w, 1};

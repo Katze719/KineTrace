@@ -127,8 +127,6 @@ struct Hybrid {
   Motion background;
   float roll = 0;
   std::optional<float> initialAxis;
-  std::vector<uint8_t> filtered;
-  Hybrid(int w, int h) : filtered(w * h) {}
   void reset() {
     next = 0;
     roll = 0;
@@ -155,7 +153,7 @@ struct Hybrid {
     }
     return {};
   }
-  KtView enhance(KtView v, KtDebugFrame *debug) {
+  KtView enhance(KtView v, uint8_t *filtered, KtDebugFrame *debug) {
     // Limit gain in shadows and average sensor noise before lifting contrast.
     int n = 0, sum = 0;
     for (int y = 0; y < v.height; y += 16)
@@ -169,23 +167,47 @@ struct Hybrid {
     if (debug)
       debug->gain_q8 = gain;
     for (int y = 0; y < v.height; y++) {
-      auto dst = filtered.data() + y * v.width;
+      auto dst = filtered + y * v.width;
       auto noise = debug && debug->stage == KT_DENOISED
                        ? debug->luma + y * debug->stride
                        : nullptr;
       auto row = v.data + y * v.row;
       auto below = y + 1 < v.height ? row + v.row : row;
-      for (int x = 0; x < v.width; x++) {
-        int i = x * v.pixel, j = x + 1 < v.width ? i + v.pixel : i;
+      auto filter = [&](int x, int i, int j) {
         int smoothed = (2 * row[i] + row[j] + below[i] + 2) >> 2;
         if (noise)
           noise[x] = smoothed;
         dst[x] = std::min(255, smoothed * gain >> 8);
+      };
+      // Separate the clamped last pixel so packed camera rows vectorize.
+      const int last = v.width - 1;
+      if (v.pixel == 1) {
+        for (int x = 0; x < last; ++x)
+          filter(x, x, x + 1);
+      } else {
+        for (int x = 0; x < last; ++x)
+          filter(x, x * v.pixel, (x + 1) * v.pixel);
       }
+      filter(last, last * v.pixel, last * v.pixel);
     }
-    return {filtered.data(), v.width, v.height, v.width, 1};
+    return {filtered, v.width, v.height, v.width, 1};
   }
 };
+
+void copyLuma(KtView src, uint8_t *dst, int stride) {
+  if (src.pixel == 1 && src.row == src.width && stride == src.width) {
+    std::memcpy(dst, src.data, src.width * src.height);
+    return;
+  }
+  for (int j = 0; j < src.height; ++j) {
+    if (src.pixel == 1)
+      std::memcpy(dst, src.data + j * src.row, src.width);
+    else
+      for (int i = 0; i < src.width; ++i)
+        dst[i] = at(src, i, j);
+    dst += stride;
+  }
+}
 
 struct Pyramid {
   std::array<std::vector<uint8_t>, 3> data;
@@ -199,14 +221,8 @@ struct Pyramid {
     }
   }
   void fill(KtView src) {
-    for (int j = 0; j < src.height; j++) {
-      auto dst = data[0].data() + j * src.width;
-      if (src.pixel == 1)
-        std::memcpy(dst, src.data + j * src.row, src.width);
-      else
-        for (int i = 0; i < src.width; i++)
-          dst[i] = at(src, i, j);
-    }
+    if (src.data != data[0].data())
+      copyLuma(src, data[0].data(), src.width);
     for (int l = 1; l < 3; l++) {
       auto prev = view[l - 1];
       auto dst = data[l].data();
@@ -906,26 +922,23 @@ struct KtTracker {
                 KtDebugFrame *debug) {
     const bool video = hybrid && hybrid->video;
     const bool idle = !tap && !state && !video;
-    if (idle && !debug)
+    if (idle && (!debug || debug->stage == KT_INPUT)) {
+      if (debug)
+        copyLuma(src, debug->luma, debug->stride);
       return {};
+    }
     const auto input = src;
     if (hybrid) {
       if (tap)
         hybrid->reset();
-      src = hybrid->enhance(src, debug);
+      // The previous pyramid is still needed for flow, but this frame's
+      // base level is free to receive the filtered pixels directly.
+      src = hybrid->enhance(src, current.data[0].data(), debug);
     }
     // Denoising and gain share a loop. The intermediate bytes were captured
     // there only when requested. A bypass carries the input through unchanged.
     if (debug && !(debug->stage == KT_DENOISED && debug->gain_q8)) {
-      auto v = debug->stage == KT_INPUT ? input : src;
-      for (int j = 0; j < h; ++j) {
-        auto row = debug->luma + debug->stride * j;
-        if (v.pixel == 1)
-          std::memcpy(row, v.data + v.row * j, w);
-        else
-          for (int i = 0; i < w; ++i)
-            row[i] = at(v, i, j);
-      }
+      copyLuma(debug->stage == KT_INPUT ? input : src, debug->luma, debug->stride);
     }
     if (idle)
       return {};
@@ -1080,9 +1093,9 @@ KtTracker *kt_create(int w, int h) {
 void kt_hybrid(KtTracker *t) {
   if (t) {
     try {
-      t->hybrid = std::make_unique<Hybrid>(t->w, t->h);
+      t->hybrid = std::make_unique<Hybrid>();
     } catch (const std::bad_alloc &) {
-      // Retain the original tracker when additional buffers are unavailable.
+      // Retain the original tracker if hybrid initialization fails.
     }
   }
 }

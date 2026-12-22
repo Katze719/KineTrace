@@ -67,12 +67,12 @@ internal class EdgeModel(context: Context, gpu: Boolean) : AutoCloseable {
 
     fun track(rgba: ByteBuffer, width: Int, height: Int, timeMs: Long, prompt: Prompt?,
               consume: (RectF, Float, Float, Int, Int, ByteBuffer) -> Unit) {
-        val retry = prompt?.let { select(rgba,width,height,it) }
+        val retry = prompt?.let { trace("mask prompt") { select(rgba,width,height,it) } }
         rgba.rewind()
         val image = ByteBufferImageBuilder(rgba, width, height, MPImage.IMAGE_FORMAT_RGBA).build()
         try {
             fun evaluate(time: Long, verify: Prompt?): Boolean {
-                val result = tracker.trackForVideo(image,time)
+                val result = trace("EdgeTAM") { tracker.trackForVideo(image,time) }
                 try {
                     val obj = result.trackedObjects().firstOrNull() ?: return false
                     val mask = result.masks().firstOrNull() ?: return false
@@ -83,7 +83,9 @@ internal class EdgeModel(context: Context, gpu: Boolean) : AutoCloseable {
                         if (obj.score()<=0 || obj.iouPrediction()<.45f || bytes[(y*mask.width+x)*4]>=0)
                             return false
                     }
-                    consume(obj.boundingBox(),obj.score(),obj.iouPrediction(),mask.width,mask.height,bytes)
+                    trace("mask render") {
+                        consume(obj.boundingBox(),obj.score(),obj.iouPrediction(),mask.width,mask.height,bytes)
+                    }
                     return true
                 } finally { result.masks().forEach { it.close() } }
             }

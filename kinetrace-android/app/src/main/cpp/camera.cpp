@@ -75,6 +75,14 @@ struct Capture {
     if (encoder)
       ANativeWindow_release(encoder);
   }
+  bool repeat(int lower, int upper) {
+    int32_t fps[] = {lower, upper};
+    return ACaptureRequest_setEntry_i32(request,
+                                        ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2,
+                                        fps) == ACAMERA_OK &&
+           ACameraCaptureSession_setRepeatingRequest(
+               session, nullptr, 1, &request, nullptr) == ACAMERA_OK;
+  }
   bool attach(ANativeWindow *window) {
     ACaptureSessionOutput *out = nullptr;
     ACameraOutputTarget *target = nullptr;
@@ -95,7 +103,8 @@ struct Engine {
   ANativeWindow *preview = nullptr;
   Live *live = nullptr;
   std::unique_ptr<Capture> capture;
-  int width, height, minFps, maxFps, rotation;
+  int width, height, minFps, maxFps, previewMin, previewMax, rotation;
+  bool warm = false;
   std::vector<uint8_t> reduced;
   uint64_t id = 0;
   bool realtime = false;
@@ -108,6 +117,16 @@ struct Engine {
     if (preview)
       ANativeWindow_release(preview);
     live_destroy(live);
+  }
+  bool start(Capture &c) {
+    // The encoder is configured for 30 fps. A faster repeating request
+    // is only used without an encoder, and only while the device is cool.
+    if (!c.encoder && !warm && previewMax > maxFps) {
+      if (c.repeat(previewMin, previewMax))
+        return true;
+      previewMax = maxFps;
+    }
+    return c.repeat(minFps, maxFps);
   }
   bool configure(JNIEnv *env, jobject surface) {
     live_end(live);
@@ -129,9 +148,6 @@ struct Engine {
       if (!c->attach(c->encoder))
         return false;
     }
-    int32_t fps[] = {minFps, maxFps};
-    ACaptureRequest_setEntry_i32(c->request,
-                                 ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps);
     uint8_t off = ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE_OFF;
     ACaptureRequest_setEntry_u8(
         c->request, ACAMERA_CONTROL_VIDEO_STABILIZATION_MODE, 1, &off);
@@ -139,8 +155,7 @@ struct Engine {
                                                    state};
     if (ACameraDevice_createCaptureSession(device, c->container, &callbacks,
                                            &c->session) != ACAMERA_OK ||
-        ACameraCaptureSession_setRepeatingRequest(
-            c->session, nullptr, 1, &c->request, nullptr) != ACAMERA_OK)
+        !start(*c))
       return false;
     if (surface)
       live_begin(live);
@@ -153,13 +168,16 @@ Engine *engine(jlong ptr) { return reinterpret_cast<Engine *>(ptr); }
 #define KT_JNI extern "C" JNIEXPORT
 KT_JNI jlong JNICALL Java_dev_kinetrace_Native_open(
     JNIEnv *env, jobject, jstring id, jobject surface, jint w, jint h, jint aw,
-    jint ah, jint rotation, jboolean realtime, jint minFps, jint maxFps) {
+    jint ah, jint rotation, jboolean realtime, jint minFps, jint maxFps,
+    jint previewMin, jint previewMax) {
   auto e = std::make_unique<Engine>();
   e->realtime = realtime;
   e->width = aw;
   e->height = ah;
   e->minFps = minFps;
   e->maxFps = maxFps;
+  e->previewMin = previewMin;
+  e->previewMax = previewMax;
   e->preview = ANativeWindow_fromSurface(env, surface);
   e->rotation = rotation;
   if (aw >= 960) {
@@ -248,6 +266,13 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
     jfloatArray result, jobject rgba, jint stage, jobject luma, jint stride,
     jfloatArray stats) {
   auto &e = *engine(ptr);
+  // Back off at MODERATE and wait for NONE before raising the rate again.
+  if (e.previewMax > e.maxFps &&
+      ((thermal >= 2 && !e.warm) || (!thermal && e.warm))) {
+    e.warm = thermal >= 2;
+    if (e.capture && !e.capture->encoder)
+      e.start(*e.capture);
+  }
   AImage *raw = nullptr;
   if (!e.capture ||
       AImageReader_acquireLatestImage(e.capture->reader, &raw) != AMEDIA_OK ||
@@ -260,7 +285,9 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
       AImage_getTimestamp(raw, &stamp) != AMEDIA_OK)
     return 0;
   if (!e.reduced.empty()) {
+    ATrace_beginSection("downsample Y");
     kt_resize(y, e.reduced.data(), e.width / 2, e.height / 2);
+    ATrace_endSection();
     y = {e.reduced.data(), e.width / 2, e.height / 2, e.width / 2, 1};
   }
   float box[4], out[19]{};
