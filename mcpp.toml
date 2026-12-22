@@ -1,0 +1,2 @@
+[workspace]
+members = ["kinetrace-core", "kinetrace-bench/cpp"]

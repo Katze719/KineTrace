@@ -1,14 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="804" viewBox="0 0 1160 804" role="img" aria-labelledby="title desc">
-  <title id="title">KineTrace Android camera pipeline</title>
-  <desc id="desc">Camera2 provides separate preview, analysis and recording surfaces. Optical flow tracks motion in the luma plane. EdgeTAM processes selected color frames and feeds mask corrections back to the tracker. The preview combines the original image with the mask and pose. Optional export applies the saved motion path to the original video.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="1352" viewBox="0 0 1160 1352" role="img" aria-labelledby="title desc">
+  <title id="title">KineTrace Android frame processing and motion filters</title>
+  <desc id="desc">Camera2 provides separate preview, encoder and YUV analysis surfaces. C++ optionally halves the luma resolution before analysis. Rust rotates the luma plane. C++ smooths dark frames, tracks corners with optical flow and filters positions with a Kalman filter. On selected frames, Kotlin runs segmentation on a separate color input. Rust checks the track ID before C++ applies a mask correction. Rust computes the stabilized crop and Media3 renders it at video timestamps.</desc>
   <defs>
     <style>
-      text { font: 20px Arial, "Liberation Sans", sans-serif; text-anchor: middle; fill: #364452 }
+      text { font: 20px Arial, "Liberation Sans", sans-serif; fill: #263745 }
+      .center { text-anchor: middle }
       .name { font: bold 22px "Liberation Mono", monospace; fill: #101923 }
-      .code { font: 19px "Liberation Mono", monospace }
-      .label { font-size: 19px; fill: #006d64 }
-      .section { font: bold 16px "Liberation Mono", monospace; letter-spacing: 1.5px; fill: #556471 }
-      rect { stroke: #344452; stroke-width: 1.6; fill: white }
+      .tag { font: bold 18px "Liberation Mono", monospace; text-anchor: end }
+      .cpp { fill: #155e9b }
+      .rust { fill: #a13e12 }
+      .kt { fill: #7042a2 }
+      .label { font-size: 19px; fill: #006d64; text-anchor: middle }
+      .when { font: bold 16px "Liberation Mono", monospace; letter-spacing: 1px; fill: #526371 }
+      .box { fill: white; stroke: #425461; stroke-width: 1.5 }
+      .rule { stroke: #c1ccd3; stroke-width: 1.3 }
       .flow { fill: none; stroke: #00796d; stroke-width: 2; marker-end: url(#arrow) }
       .optional { stroke-dasharray: 6 5 }
     </style>
@@ -16,67 +21,127 @@
       <path d="M0 0 7 3.5 0 7Z" fill="#00796d"/>
     </marker>
   </defs>
-  <path fill="#f8fafb" d="M0 0H1160V804H0Z"/>
+  <path fill="#f8fafb" d="M0 0H1160V1352H0Z"/>
 
-  <!-- Camera session and its three independent outputs. -->
-  <rect x="368" y="26" width="424" height="58"/>
-  <text class="name" x="580" y="62">Camera2 NDK</text>
-  <path class="flow" d="M580 84V141"/>
-  <text class="label" x="684" y="119">YUV_420_888</text>
-  <path class="flow" d="M792 55H1124V552H1053"/>
-  <text class="label" transform="translate(1107 300) rotate(-90)">Preview surface</text>
-  <path class="flow optional" d="M368 55H36V709H107"/>
-  <text class="label" transform="translate(61 276) rotate(-90)">Encoder surface</text>
+  <!-- Camera surfaces. Preview and recording bypass the analysis filters. -->
+  <rect class="box" x="336" y="24" width="488" height="56"/>
+  <text class="name center" x="580" y="59">Camera2 NDK</text>
+  <path class="flow" d="M580 80V128"/>
+  <text class="label" x="754" y="111">YUV_420_888 + timestamp</text>
+  <path class="flow" d="M824 52H1128V1000H1075"/>
+  <text class="label" transform="translate(1112 491) rotate(-90)">Preview surface</text>
+  <path class="flow optional" d="M336 52H32V1227H89"/>
+  <text class="label" transform="translate(57 499) rotate(-90)">Encoder surface · recording only</text>
 
-  <rect x="295" y="144" width="570" height="60"/>
-  <text class="name" x="580" y="181">AImageReader → Native.poll()</text>
-  <path class="flow" d="M325 204V275"/>
-  <text class="label" x="208" y="245">Y plane + timestamp</text>
-  <path class="flow" d="M835 204V275"/>
-  <text class="label" x="949" y="233">RGBA</text>
-  <text class="label" x="949" y="256">selected frames</text>
+  <rect class="box" x="216" y="131" width="728" height="90"/>
+  <text class="name" x="238" y="165">AImageReader → Native.poll()</text>
+  <text class="tag cpp" x="922" y="165">C++</text>
+  <text x="238" y="199">Width ≥ 960 px → downsample Y by 2 using 2×2 means. Keep U, V.</text>
+  <path class="flow" d="M309 221V277"/>
+  <text class="label" x="421" y="256">Y · each frame</text>
+  <path class="flow" d="M855 221V277"/>
+  <text class="label" x="730" y="256">YUV · selected frames</text>
 
-  <!-- Motion and segmentation run at different rates. -->
-  <rect x="110" y="278" width="374" height="158"/>
-  <text class="section" x="297" y="307">RUST / C++</text>
-  <text class="name" x="297" y="344">live_frame()</text>
-  <text x="297" y="380">Pyramidal optical flow</text>
-  <text x="297" y="409">Subject pose + camera motion</text>
+  <!-- Same source time, separate luma and color transforms. -->
+  <rect class="box" x="92" y="280" width="434" height="88"/>
+  <text class="name" x="112" y="314">live_frame()</text>
+  <text class="tag rust" x="506" y="314">RUST</text>
+  <text x="112" y="347">Rotate Y upright. At 0°, reuse the buffer.</text>
+  <rect class="box" x="638" y="280" width="434" height="88"/>
+  <text class="name" x="658" y="314">kt::rgba()</text>
+  <text class="tag cpp" x="1052" y="314">C++</text>
+  <text x="658" y="347">Convert YUV to RGBA and rotate upright.</text>
+  <path class="flow" d="M309 368V407"/>
+  <path class="flow" d="M855 368V407"/>
 
-  <rect x="676" y="278" width="374" height="158"/>
-  <text class="section" x="863" y="307">KOTLIN / ASYNC</text>
-  <text class="name" x="863" y="344">MaskWorker</text>
-  <text x="863" y="378">Object tap → MagicTouch mask</text>
-  <text x="863" y="409">Mask, point or box → EdgeTAM</text>
-  <path class="flow" d="M676 356H487"/>
-  <text class="code" x="580" y="340">live_refine()</text>
-  <text class="label" x="580" y="385">32×32 mask</text>
-  <text class="label" x="580" y="408">box + quality</text>
+  <!-- Temporal estimates use image measurements, not filtered preview pixels. -->
+  <rect class="box" x="92" y="410" width="434" height="451"/>
+  <text class="name" x="112" y="445">KtTracker::step</text>
+  <text class="tag cpp" x="506" y="445">C++</text>
+  <path class="rule" d="M92 462H526M92 559H526M92 648H526M92 739H526"/>
+  <text class="when" x="112" y="489">IF SAMPLED MEAN Y &lt; 96</text>
+  <text x="112" y="518">Denoise → (2Y + right + below) / 4</text>
+  <text x="112" y="544">Apply gain toward mean 96, capped at 2×.</text>
+  <text class="when" x="112" y="585">BEFORE MOTION ESTIMATION</text>
+  <text x="112" y="612">Still scene in tracking mode → reuse pose.</text>
+  <text x="112" y="637">Otherwise build a 3-level luma pyramid.</text>
+  <text class="when" x="112" y="675">IN VIDEO MODE</text>
+  <text x="112" y="703">Fit camera motion to background points.</text>
+  <text x="112" y="728">Start lock → correct drift with frame 1.</text>
+  <text class="when" x="112" y="766">WITH A SUBJECT</text>
+  <text x="112" y="794">7×7 Lucas–Kanade flow on corners</text>
+  <text x="112" y="820">Reject round-trip errors &gt; 1 px.</text>
+  <text x="112" y="846">Median flow → fit pose → Kalman (x, y)</text>
 
-  <path class="flow" d="M297 436V502"/>
-  <text class="label" x="390" y="476">Motion sample</text>
-  <path class="flow" d="M863 436V502"/>
-  <text class="label" x="954" y="476">ALPHA_8 mask</text>
-  <rect x="110" y="505" width="374" height="94"/>
-  <text class="name" x="297" y="544">Stabilizer::update</text>
-  <text x="297" y="577">Pan, zoom and roll</text>
-  <path class="flow" d="M484 552H673"/>
-  <text class="label" x="580" y="536">Pose + crop</text>
-  <rect x="676" y="505" width="374" height="94"/>
-  <text class="name" x="863" y="544">TextureView + Overlay</text>
-  <text x="863" y="577">Live preview</text>
+  <!-- Mask inference, validation and feedback. -->
+  <rect class="box" x="638" y="410" width="434" height="290"/>
+  <text class="name" x="658" y="445">MaskWorker</text>
+  <text class="tag kt" x="1052" y="445">KOTLIN</text>
+  <path class="rule" d="M638 462H1072M638 587H1072"/>
+  <text class="when" x="658" y="489">ON SELECTION</text>
+  <text x="658" y="518">Object → MagicTouch at 512×512</text>
+  <text x="658" y="544">Keep the tapped region at p ≥ 0.5.</text>
+  <text x="658" y="571">Detail → point · Drag → box</text>
+  <text class="when" x="658" y="614">ON SELECTION AND ASYNC REFRESH</text>
+  <text x="658" y="642">EdgeTAM → reject mask if quality &lt; 0.45</text>
+  <text x="658" y="666">150 ms nominal · 100 ms if uncertain</text>
+  <text x="658" y="690">Heat or load → 300–500 ms or pause</text>
+  <path class="flow" d="M814 700V752"/>
+  <text class="label" x="937" y="733">32×32 mask + box</text>
+  <rect class="box" x="638" y="755" width="434" height="106"/>
+  <text class="name" x="658" y="789">live_refine()</text>
+  <text class="tag rust" x="1052" y="789">RUST</text>
+  <text x="658" y="819">Match track ID and validate the box.</text>
+  <text x="658" y="846">Check mask size and pose.</text>
+  <text class="tag cpp" x="1052" y="846">C++</text>
+  <path class="flow" d="M638 812H529"/>
+  <text class="label" x="582" y="797">Refine</text>
+  <path class="flow" d="M855 861V918"/>
+  <text class="label" x="958" y="898">Accepted mask</text>
 
-  <!-- Save tracking samples independently of the rendered preview. -->
-  <circle cx="297" cy="469" r="4" fill="#00796d"/>
-  <path class="flow optional" d="M297 469H73V701M73 717V746H107"/>
-  <path stroke="#b3bec6" d="M110 644H412M748 644H1050"/>
-  <text class="section" x="580" y="650">OPTIONAL VIDEO OUTPUT</text>
-  <rect x="110" y="680" width="374" height="96"/>
-  <text class="code" x="297" y="716">MediaCodec → original.mp4</text>
-  <text class="code" x="297" y="753">live_save() → track.jsonl</text>
-  <path class="flow" d="M484 728H673"/>
-  <text class="label" x="580" y="712">Video + track</text>
-  <rect x="676" y="680" width="374" height="96"/>
-  <text class="name" x="863" y="717">Media3 Transformer</text>
-  <text x="863" y="753">Per-frame crop + rotation → MP4</text>
+  <!-- The stabilizer changes coordinates. The overlay stays on the preview. -->
+  <path class="flow" d="M309 861V918"/>
+  <text class="label" x="414" y="898">Motion sample</text>
+  <rect class="box" x="92" y="921" width="434" height="199"/>
+  <text class="name" x="112" y="956">Stabilizer::update</text>
+  <text class="tag rust" x="506" y="956">RUST</text>
+  <path class="rule" d="M92 971H526"/>
+  <text x="112" y="999">Pan, zoom, roll → exponential smoothing</text>
+  <text x="112" y="1025">Follow → 10% dead zone + velocity lead</text>
+  <text x="112" y="1051">Subject roll → hold initial orientation</text>
+  <text x="112" y="1077">Start lock overrides these filters.</text>
+  <text x="112" y="1105">Clamp the rotated crop to image bounds.</text>
+  <path class="flow" d="M526 1020H635"/>
+  <text class="label" x="582" y="1004">Pose</text>
+  <text class="label" x="582" y="1046">+ crop</text>
+  <rect class="box" x="638" y="921" width="434" height="199"/>
+  <text class="name" x="658" y="956">TextureView + Overlay</text>
+  <text class="tag kt" x="1052" y="956">KOTLIN</text>
+  <path class="rule" d="M638 971H1072"/>
+  <text x="658" y="1001">Move the last mask with the tracked pose</text>
+  <text x="658" y="1029">between segmentation updates.</text>
+  <text x="658" y="1070">Video → show the crop frame or apply</text>
+  <text x="658" y="1098">the transform for live stabilization.</text>
+
+  <!-- Save original pixels and motion separately. Recompute at video PTS. -->
+  <circle cx="309" cy="889" r="4" fill="#00796d"/>
+  <path class="flow optional" d="M309 889H66V1219M66 1235V1295H89"/>
+  <path class="rule" d="M92 1158H417M743 1158H1072"/>
+  <text class="when center" x="580" y="1164">OPTIONAL RECORDING</text>
+  <rect class="box" x="92" y="1196" width="434" height="130"/>
+  <text class="name" x="112" y="1234">MediaCodec</text>
+  <text class="tag kt" x="506" y="1234">KOTLIN</text>
+  <text x="112" y="1263">H.264 → original.mp4</text>
+  <path class="rule" d="M92 1277H526"/>
+  <text x="112" y="1303">live_save() → track.jsonl</text>
+  <text class="tag rust" x="506" y="1303">RUST</text>
+  <path class="flow" d="M526 1261H635"/>
+  <text class="label" x="582" y="1245">On stop</text>
+  <rect class="box" x="638" y="1196" width="434" height="130"/>
+  <text class="name" x="658" y="1234">Stabilizer::path</text>
+  <text class="tag rust" x="1052" y="1234">RUST</text>
+  <text x="658" y="1263">Interpolate motion at video timestamps.</text>
+  <path class="rule" d="M638 1277H1072"/>
+  <text x="658" y="1303">Crop + rotate → MP4</text>
+  <text class="tag kt" x="1052" y="1303">MEDIA3</text>
 </svg>
