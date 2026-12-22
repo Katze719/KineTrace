@@ -10,9 +10,6 @@ import kotlin.math.abs
 internal fun checkStabilization(context: Context) {
     val clip = Clip(Files.createTempDirectory(context.cacheDir.toPath(),"stab").toFile())
     try {
-        context.resources.openRawResource(R.raw.demo_original).use { input ->
-            clip.original.outputStream().use { input.copyTo(it) }
-        }
         clip.track.writeText("""
             {"version":1,"source":[960,540],"rotation_cw":0,"coordinates":"upright-normalized-xywh","analysis":[640,360],"clock":"video"}
             {"pts_us":0,"frame_id":0,"track_id":1,"box_xywh":[0.45,0.45,0.1,0.1],"velocity":[0,0],"state":"tracked","confidence":1,"motion":[0,0,0,0,0]}
@@ -20,11 +17,12 @@ internal fun checkStabilization(context: Context) {
         """.trimIndent())
         for (square in listOf(false,true)) {
             val mode = Stabilization.SUBJECT_ROLL or Stabilization.FOLLOW
-            val path = ExportPath(clip,square,mode)
+            val times = longArrayOf(0,100000)
+            val path = ExportPath(clip,square,mode,times)
             val h = 360
             val w = if (square) h else 640
             val boxes = FloatArray(10)
-            check(Native.path(clip.track.path,w,h,longArrayOf(0,100000),boxes,mode))
+            check(Native.path(clip.track.path,w,h,times,boxes,mode))
             val frame = FloatArray(19)
             boxes.copyInto(frame,4,5,9)
             frame[17] = boxes[9]

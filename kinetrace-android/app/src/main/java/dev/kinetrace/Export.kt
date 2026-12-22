@@ -16,9 +16,30 @@ import org.json.JSONObject
 import java.io.File
 import kotlin.concurrent.thread
 
+private fun videoTimes(file: File): LongArray {
+    val input = MediaExtractor()
+    try {
+        input.setDataSource(file.path)
+        input.selectTrack((0 until input.trackCount).first {
+            input.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("video/")
+        })
+        val pts = mutableListOf<Long>()
+        while (input.sampleTime >= 0) {
+            pts += input.sampleTime
+            if (!input.advance()) break
+        }
+        check(pts.isNotEmpty()) { "No video frames" }
+        return pts.sorted().toLongArray()
+    } finally {
+        input.release()
+    }
+}
+
 @UnstableApi
-internal class ExportPath(clip: Clip, square: Boolean, options: Int) : MatrixTransformation {
-    private val times: LongArray
+internal class ExportPath(
+    clip: Clip, square: Boolean, options: Int,
+    private val times: LongArray = videoTimes(clip.original)
+) : MatrixTransformation {
     private val boxes: FloatArray
     private val size: Size
     private val source: Size
@@ -31,21 +52,6 @@ internal class ExportPath(clip: Clip, square: Boolean, options: Int) : MatrixTra
         val h = src.getInt(1) / 3 * 2
         val side = minOf(w, h)
         size = if (square) Size(side, side) else Size(w, h)
-        val input = MediaExtractor()
-        try {
-            input.setDataSource(clip.original.path)
-            input.selectTrack((0 until input.trackCount).first {
-                input.getTrackFormat(it).getString(MediaFormat.KEY_MIME)!!.startsWith("video/")
-            })
-            val pts = mutableListOf<Long>()
-            while (input.sampleTime >= 0) {
-                pts += input.sampleTime
-                if (!input.advance()) break
-            }
-            times = pts.sorted().toLongArray()
-        } finally {
-            input.release()
-        }
         boxes = FloatArray(times.size * 5)
         check(Native.path(clip.track.path, size.width, size.height, times, boxes, options)) { "Invalid tracking data" }
     }

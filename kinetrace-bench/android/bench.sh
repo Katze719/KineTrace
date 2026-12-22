@@ -10,11 +10,15 @@ mkdir -p "$out"
 ndk=${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/27.2.12479018}
 remote=$(adb shell 'mktemp -d /data/local/tmp/kinetrace.XXXXXX' | tr -d '\r')
 [[ "$remote" =~ ^/data/local/tmp/kinetrace\.[[:alnum:]]+$ ]]
+fixture=$(mktemp -d)
 cleanup(){
+    rm -f "$fixture"/{car.mp4,taps.json,truth.csv}
+    rmdir "$fixture"
     adb shell "cd '$remote' && rm -f input.y before after && cd .. && rmdir '$remote'" || true
 }
 trap cleanup EXIT
-ffmpeg -v error -nostdin -i kinetrace-android/app/src/main/res/raw/demo_original.mp4 -vf scale=640:360 -pix_fmt gray -f rawvideo -y "$out/input.y"
+python3 tests/fixture.py "$fixture"
+ffmpeg -v error -nostdin -i "$fixture/car.mp4" -vf scale=640:360 -pix_fmt gray -f rawvideo -y "$out/input.y"
 adb push "$out/input.y" "$remote/input.y"
 for variant in before after; do
     ref=OFF

@@ -14,9 +14,9 @@ android {
         applicationId "dev.kinetrace"
         minSdk 29
         targetSdk 35
-        versionCode 7
+        versionCode 8
         testInstrumentationRunner "dev.kinetrace.MaskBenchmark"
-        versionName "0.7"
+        versionName "0.8"
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         externalNativeBuild {
             cmake { cppFlags "-std=c++23 -O3 -Wall" }

@@ -7,6 +7,7 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <uses-feature android:name="android.hardware.camera.any"/>
     <application android:allowBackup="false" android:dataExtractionRules="@xml/extraction_rules" android:label="@string/app_name" android:theme="@style/AppTheme" android:icon="@drawable/ic_kinetrace">
+        <activity android:name=".TutorialActivity" android:screenOrientation="behind" android:exported="false"/>
         <activity android:name=".RecordingsActivity" android:screenOrientation="behind" android:exported="false"/>
         <activity android:name=".MainActivity" android:screenOrientation="landscape" android:exported="true">
             <intent-filter>

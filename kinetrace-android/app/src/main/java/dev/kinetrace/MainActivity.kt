@@ -120,7 +120,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setText(R.string.demo)
             textSize = 13f
             setPadding(0,0,0,0)
-            setOnClickListener { play(null) }
+            contentDescription = getString(R.string.tutorial)
+            setOnClickListener { startActivity(Intent(this@MainActivity,TutorialActivity::class.java)) }
         }
         title.addView(demo,LinearLayout.LayoutParams(dp(58),dp(40)))
         status = TextView(this).apply {
@@ -562,11 +563,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
     }
 
-    private fun play(dest: Clip?) {
+    private fun play(dest: Clip) {
         disconnect()
-        fun sample(id: Int) = Uri.parse("android.resource://$packageName/$id")
-        val original = dest?.let { Uri.fromFile(it.original) } ?: sample(R.raw.demo_original)
-        val follow = dest?.let { Uri.fromFile(it.rendered(square.isChecked)) } ?: sample(R.raw.demo_follow)
+        val original = Uri.fromFile(dest.original)
+        val follow = Uri.fromFile(dest.rendered(square.isChecked))
         player = showPlayback(listOf(R.string.original to original, R.string.reframed to follow)) {
             player = null
             if (!isFinishing && !isDestroyed) connect()

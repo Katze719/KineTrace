@@ -1,4 +1,4 @@
-// Fixed-input benchmark. Reads the bundled ten-second clip predecoded as gray8.
+// Fixed-input benchmark. Reads the ten-second tests/fixture.py clip predecoded as gray8.
 // The timed region excludes disk I/O, allocation and CSV output.
 #include "kinetrace.h"
 #include <algorithm>
@@ -31,7 +31,7 @@ bool replay(FILE *file, int run) {
                                                             kt_destroy);
   if (!tracker)
     return false;
-  KtBox selection{28.f / 960, 282.f / 540, 108.f / 960, 60.f / 540};
+  KtBox selection{15.f / 960, 286.f / 540, 90.f / 960, 60.f / 540};
   std::vector<uint8_t> pixels(w * h);
   std::array<Row, frames> rows{};
   for (int id = 0; id < frames; id++) {
