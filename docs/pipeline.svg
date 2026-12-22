@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1160" height="1352" viewBox="0 0 1160 1352" role="img" aria-labelledby="title desc">
   <title id="title">KineTrace Android frame processing and motion filters</title>
-  <desc id="desc">Camera2 provides separate preview, encoder and YUV analysis surfaces. C++ optionally halves the luma resolution before analysis. Rust rotates the luma plane. C++ smooths dark frames, tracks corners with optical flow and filters positions with a Kalman filter. On selected frames, Kotlin runs segmentation on a separate color input. Rust checks the track ID before C++ applies a mask correction. Rust computes the stabilized crop and Media3 renders it at video timestamps.</desc>
+  <desc id="desc">Camera2 provides separate preview, encoder and YUV analysis surfaces. C++ optionally halves the luma resolution before analysis. Rust rotates the luma plane. On dark frames C++ applies noise reduction followed by brightness correction. Optical flow estimates subject motion and a Kalman filter smooths the position. On selected frames, Kotlin runs segmentation on a separate color input. Rust checks the track ID before C++ applies a mask correction. Rust computes the stabilized crop and Media3 renders it at video timestamps.</desc>
   <defs>
     <style>
       text { font: 20px Arial, "Liberation Sans", sans-serif; fill: #263745 }
@@ -8,6 +8,8 @@
       .name { font: bold 22px "Liberation Mono", monospace; fill: #101923 }
       .tag { font: bold 18px "Liberation Mono", monospace; text-anchor: end }
       .cpp { fill: #155e9b }
+      .stage { font-weight: bold; font-size: 22px; fill: #155e9b }
+      .step { font: bold 18px "Liberation Mono", monospace; fill: white; text-anchor: middle }
       .rust { fill: #a13e12 }
       .kt { fill: #7042a2 }
       .label { font-size: 19px; fill: #006d64; text-anchor: middle }
@@ -58,20 +60,34 @@
   <rect class="box" x="92" y="410" width="434" height="451"/>
   <text class="name" x="112" y="445">KtTracker::step</text>
   <text class="tag cpp" x="506" y="445">C++</text>
-  <path class="rule" d="M92 462H526M92 559H526M92 648H526M92 739H526"/>
-  <text class="when" x="112" y="489">IF SAMPLED MEAN Y &lt; 96</text>
-  <text x="112" y="518">Denoise → (2Y + right + below) / 4</text>
-  <text x="112" y="544">Apply gain toward mean 96, capped at 2×.</text>
-  <text class="when" x="112" y="585">BEFORE MOTION ESTIMATION</text>
-  <text x="112" y="612">Still scene in tracking mode → reuse pose.</text>
-  <text x="112" y="637">Otherwise build a 3-level luma pyramid.</text>
-  <text class="when" x="112" y="675">IN VIDEO MODE</text>
-  <text x="112" y="703">Fit camera motion to background points.</text>
-  <text x="112" y="728">Start lock → correct drift with frame 1.</text>
-  <text class="when" x="112" y="766">WITH A SUBJECT</text>
-  <text x="112" y="794">7×7 Lucas–Kanade flow on corners</text>
-  <text x="112" y="820">Reject round-trip errors &gt; 1 px.</text>
-  <text x="112" y="846">Median flow → fit pose → Kalman (x, y)</text>
+  <path d="M93 462H525V605H93Z" fill="#edf5fb"/>
+  <path class="rule" d="M92 462H526M92 605H526M92 778H526"/>
+  <g class="cpp">
+    <circle cx="128" cy="507" r="16"/>
+    <circle cx="128" cy="564" r="16"/>
+    <circle cx="128" cy="633" r="16"/>
+    <circle cx="128" cy="722" r="16"/>
+  </g>
+  <path class="flow" d="M128 525V545"/>
+  <path class="flow" d="M128 582V614"/>
+  <path class="flow" d="M128 651V703"/>
+  <text class="when" x="158" y="484">ONLY IF SAMPLED MEAN Y &lt; 96</text>
+  <text class="step" x="128" y="513">1</text>
+  <text class="stage" x="158" y="514">Noise reduction</text>
+  <text x="158" y="538">(2Y + right + below) / 4</text>
+  <text class="step" x="128" y="570">2</text>
+  <text class="stage" x="158" y="571">Brightness correction</text>
+  <text x="158" y="595">Target mean 96 · max gain 2×</text>
+  <text class="step" x="128" y="639">3</text>
+  <text class="stage" x="158" y="640">Optical flow</text>
+  <text x="158" y="666">3-level pyramid · 7×7 Lucas–Kanade</text>
+  <text x="158" y="691">Reject round-trip errors &gt; 1 px.</text>
+  <text class="step" x="128" y="728">4</text>
+  <text class="stage" x="158" y="729">Kalman filter</text>
+  <text x="158" y="756">Smooth subject position and velocity.</text>
+  <text class="when" x="112" y="802">CAMERA MOTION · VIDEO ONLY</text>
+  <text x="112" y="826">Fit motion to background points.</text>
+  <text x="112" y="850">Start lock → correct drift with frame 1.</text>
 
   <!-- Mask inference, validation and feedback. -->
   <rect class="box" x="638" y="410" width="434" height="290"/>
@@ -94,8 +110,8 @@
   <text x="658" y="819">Match track ID and validate the box.</text>
   <text x="658" y="846">Check mask size and pose.</text>
   <text class="tag cpp" x="1052" y="846">C++</text>
-  <path class="flow" d="M638 812H529"/>
-  <text class="label" x="582" y="797">Refine</text>
+  <path class="flow" d="M638 812H582V754H529"/>
+  <text class="label" x="582" y="738">Refine</text>
   <path class="flow" d="M855 861V918"/>
   <text class="label" x="958" y="898">Accepted mask</text>
 
