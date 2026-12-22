@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1160" height="804" viewBox="0 0 1160 804" role="img" aria-labelledby="title desc">
+  <title id="title">KineTrace Android camera pipeline</title>
+  <desc id="desc">Camera2 provides separate preview, analysis and recording surfaces. Optical flow tracks motion in the luma plane. EdgeTAM processes selected color frames and feeds mask corrections back to the tracker. The preview combines the original image with the mask and pose. Optional export applies the saved motion path to the original video.</desc>
+  <defs>
+    <style>
+      text { font: 20px Arial, "Liberation Sans", sans-serif; text-anchor: middle; fill: #364452 }
+      .name { font: bold 22px "Liberation Mono", monospace; fill: #101923 }
+      .code { font: 19px "Liberation Mono", monospace }
+      .label { font-size: 19px; fill: #006d64 }
+      .section { font: bold 16px "Liberation Mono", monospace; letter-spacing: 1.5px; fill: #556471 }
+      rect { stroke: #344452; stroke-width: 1.6; fill: white }
+      .flow { fill: none; stroke: #00796d; stroke-width: 2; marker-end: url(#arrow) }
+      .optional { stroke-dasharray: 6 5 }
+    </style>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0 7 3.5 0 7Z" fill="#00796d"/>
+    </marker>
+  </defs>
+  <path fill="#f8fafb" d="M0 0H1160V804H0Z"/>
+
+  <!-- Camera session and its three independent outputs. -->
+  <rect x="368" y="26" width="424" height="58"/>
+  <text class="name" x="580" y="62">Camera2 NDK</text>
+  <path class="flow" d="M580 84V141"/>
+  <text class="label" x="684" y="119">YUV_420_888</text>
+  <path class="flow" d="M792 55H1124V552H1053"/>
+  <text class="label" transform="translate(1107 300) rotate(-90)">Preview surface</text>
+  <path class="flow optional" d="M368 55H36V709H107"/>
+  <text class="label" transform="translate(61 276) rotate(-90)">Encoder surface</text>
+
+  <rect x="295" y="144" width="570" height="60"/>
+  <text class="name" x="580" y="181">AImageReader → Native.poll()</text>
+  <path class="flow" d="M325 204V275"/>
+  <text class="label" x="208" y="245">Y plane + timestamp</text>
+  <path class="flow" d="M835 204V275"/>
+  <text class="label" x="949" y="233">RGBA</text>
+  <text class="label" x="949" y="256">selected frames</text>
+
+  <!-- Motion and segmentation run at different rates. -->
+  <rect x="110" y="278" width="374" height="158"/>
+  <text class="section" x="297" y="307">RUST / C++</text>
+  <text class="name" x="297" y="344">live_frame()</text>
+  <text x="297" y="380">Pyramidal optical flow</text>
+  <text x="297" y="409">Subject pose + camera motion</text>
+
+  <rect x="676" y="278" width="374" height="158"/>
+  <text class="section" x="863" y="307">KOTLIN / ASYNC</text>
+  <text class="name" x="863" y="344">MaskWorker</text>
+  <text x="863" y="378">Object tap → MagicTouch mask</text>
+  <text x="863" y="409">Mask, point or box → EdgeTAM</text>
+  <path class="flow" d="M676 356H487"/>
+  <text class="code" x="580" y="340">live_refine()</text>
+  <text class="label" x="580" y="385">32×32 mask</text>
+  <text class="label" x="580" y="408">box + quality</text>
+
+  <path class="flow" d="M297 436V502"/>
+  <text class="label" x="390" y="476">Motion sample</text>
+  <path class="flow" d="M863 436V502"/>
+  <text class="label" x="954" y="476">ALPHA_8 mask</text>
+  <rect x="110" y="505" width="374" height="94"/>
+  <text class="name" x="297" y="544">Stabilizer::update</text>
+  <text x="297" y="577">Pan, zoom and roll</text>
+  <path class="flow" d="M484 552H673"/>
+  <text class="label" x="580" y="536">Pose + crop</text>
+  <rect x="676" y="505" width="374" height="94"/>
+  <text class="name" x="863" y="544">TextureView + Overlay</text>
+  <text x="863" y="577">Live preview</text>
+
+  <!-- Save tracking samples independently of the rendered preview. -->
+  <circle cx="297" cy="469" r="4" fill="#00796d"/>
+  <path class="flow optional" d="M297 469H73V701M73 717V746H107"/>
+  <path stroke="#b3bec6" d="M110 644H412M748 644H1050"/>
+  <text class="section" x="580" y="650">OPTIONAL VIDEO OUTPUT</text>
+  <rect x="110" y="680" width="374" height="96"/>
+  <text class="code" x="297" y="716">MediaCodec → original.mp4</text>
+  <text class="code" x="297" y="753">live_save() → track.jsonl</text>
+  <path class="flow" d="M484 728H673"/>
+  <text class="label" x="580" y="712">Video + track</text>
+  <rect x="676" y="680" width="374" height="96"/>
+  <text class="name" x="863" y="717">Media3 Transformer</text>
+  <text x="863" y="753">Per-frame crop + rotation → MP4</text>
+</svg>
