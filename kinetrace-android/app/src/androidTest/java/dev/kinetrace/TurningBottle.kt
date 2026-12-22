@@ -54,6 +54,17 @@ internal fun turningBottle(model: EdgeModel, report: StringBuilder) {
             19 -> Prompt(floatArrayOf(.4f,.4f,.132f,.2f), (x+25)/640,.5f,false)
             else -> null
         }
+        if (i == 0) {
+            var labelOnly = false
+            val detail = checkNotNull(prompt).copy(detail = true)
+            model.track(pixels,640,360,9500L,detail) { box, score, iou, w, h, mask ->
+                val shape = renderer.render(box,score,iou,w,h,mask)
+                fun covers(y: Int) = shape != null && Color.alpha(shape.bitmap.getPixel(x.toInt(),y)) > 0
+                labelOnly = covers((detail.y*h).toInt()) && !covers(70) && !covers(295)
+            }
+            check(labelOnly) { "Detail tap did not isolate the label" }
+            report.appendLine("Detail tap isolated the bottle label")
+        }
         model.track(pixels,640,360,10000L+i*160,prompt) { box, score, iou, w, h, mask ->
             val shape = renderer.render(box,score,iou,w,h,mask)
             val rad = angle*PI/180
@@ -62,7 +73,9 @@ internal fun turningBottle(model: EdgeModel, report: StringBuilder) {
                 val v = (180+d*cos(rad)).roundToInt()
                 return shape != null && Color.alpha(shape.bitmap.getPixel(u,v))>0
             }
-            if (covers(-110) && covers(115)) hits++
+            val whole = covers(-110) && covers(115)
+            if (i == 0) check(whole) { "The same tap in Object mode missed the neck or base" }
+            if (whole) hits++
             else report.appendLine("Incomplete silhouette at $angle degrees")
         }
     }

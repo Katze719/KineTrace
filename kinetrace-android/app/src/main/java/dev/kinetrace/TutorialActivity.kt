@@ -153,7 +153,8 @@ class TutorialActivity : Activity() {
         val index = chapters.indexOfLast { it.first <= position }
         if (index != chapter) {
             chapter = index
-            heading.text = getString(R.string.chapter_title,index+1,chapters.size,getString(chapters[index].second))
+            val number: Int = index + 1
+            heading.text = getString(R.string.chapter_title,number,chapters.size,getString(chapters[index].second))
         }
         val label = captions.last { it.first <= position }.second
         if (cue != label) {

@@ -1,0 +1,6 @@
+MagicTouch interactive segmentation model, float32 version 1
+Google MediaPipe
+https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite
+
+Distributed unmodified under the Apache License, Version 2.0.
+The license text is included in assets/edgetam/LICENSE.

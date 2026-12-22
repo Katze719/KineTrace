@@ -2,6 +2,7 @@ package dev.kinetrace
 
 import android.content.Context
 import android.graphics.RectF
+import android.util.Log
 import com.google.mediapipe.framework.image.ByteBufferExtractor
 import com.google.mediapipe.framework.image.ByteBufferImageBuilder
 import com.google.mediapipe.framework.image.MPImage
@@ -13,7 +14,8 @@ import com.google.mediapipe.tasks.vision.masktracker.MaskTrackerOptions
 import com.google.mediapipe.tasks.vision.masktracker.ObjectSelection
 import java.nio.ByteBuffer
 
-internal data class Prompt(val box: FloatArray, val x: Float, val y: Float, val drag: Boolean)
+internal data class Prompt(val box: FloatArray, val x: Float, val y: Float, val drag: Boolean,
+                           val detail: Boolean = false)
 
 internal class EdgeModel(context: Context, gpu: Boolean) : AutoCloseable {
     private val tracker = MaskTracker.createFromOptions(context, MaskTrackerOptions.builder()
@@ -24,16 +26,48 @@ internal class EdgeModel(context: Context, gpu: Boolean) : AutoCloseable {
         .setEnableRoiTracking(true)
         .build())
 
+    private var segmenter = runCatching { TapSegmenter(context) }
+        .onFailure { Log.w("EdgeModel","Object segmenter unavailable",it) }.getOrNull()
+
+    private fun addBox(b: FloatArray) {
+        tracker.addObject(1,ObjectSelection.ofBox(RectF(b[0],b[1],b[0]+b[2],b[1]+b[3])))
+    }
+
+    // A drawn box and a detail tap are explicit instructions. Only a
+    // whole-object tap needs an extra segmentation pass on the first frame.
+    private fun select(rgba: ByteBuffer, w: Int, h: Int, prompt: Prompt): Prompt? {
+        tracker.reset()
+        if (prompt.drag) {
+            addBox(prompt.box)
+            return null
+        }
+        if (prompt.detail) {
+            tracker.addObject(1,ObjectSelection.ofPositivePoint(prompt.x,prompt.y))
+            return prompt
+        }
+        try {
+            segmenter?.segment(rgba,w,h,prompt)?.use {
+                tracker.addObject(1,it)
+                return prompt
+            }
+        } catch (e: Exception) {
+            Log.w("EdgeModel","Falling back to edge detection",e)
+            segmenter?.close()
+            segmenter = null
+            tracker.reset()
+        }
+        val target = SubjectBounds.select(rgba,w,h,prompt)
+        if (target.drag) {
+            addBox(target.box)
+            return prompt
+        }
+        tracker.addObject(1,ObjectSelection.ofPositivePoint(prompt.x,prompt.y))
+        return null
+    }
+
     fun track(rgba: ByteBuffer, width: Int, height: Int, timeMs: Long, prompt: Prompt?,
               consume: (RectF, Float, Float, Int, Int, ByteBuffer) -> Unit) {
-        val target = prompt?.let { SubjectBounds.select(rgba,width,height,it) }
-        if (target != null) {
-            tracker.reset()
-            val b = target.box
-            tracker.addObject(1, if (target.drag) ObjectSelection.ofBox(
-                RectF(b[0], b[1], b[0]+b[2], b[1]+b[3]))
-                else ObjectSelection.ofPositivePoint(target.x, target.y))
-        }
+        val retry = prompt?.let { select(rgba,width,height,it) }
         rgba.rewind()
         val image = ByteBufferImageBuilder(rgba, width, height, MPImage.IMAGE_FORMAT_RGBA).build()
         try {
@@ -53,16 +87,19 @@ internal class EdgeModel(context: Context, gpu: Boolean) : AutoCloseable {
                     return true
                 } finally { result.masks().forEach { it.close() } }
             }
-            // An inferred box must actually segment the tapped point. Retry
-            // once on this same image with the unmodified tap if it misses.
-            val inferred = prompt?.takeIf { target !== it }
-            if (!evaluate(timeMs,inferred) && inferred != null) {
+            // Retry once on the same frame. Keep an uncertain detail local,
+            // or drop an inferred object mask that missed the tap.
+            if (!evaluate(timeMs,retry) && retry != null) {
                 tracker.reset()
-                tracker.addObject(1,ObjectSelection.ofPositivePoint(inferred.x,inferred.y))
+                if (retry.detail) addBox(retry.box)
+                else tracker.addObject(1,ObjectSelection.ofPositivePoint(retry.x,retry.y))
                 evaluate(timeMs+1,null)
             }
         } finally { image.close() }
     }
 
-    override fun close() = tracker.close()
+    override fun close() {
+        segmenter?.close()
+        tracker.close()
+    }
 }

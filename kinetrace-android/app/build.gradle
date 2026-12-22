@@ -1,22 +1,22 @@
 plugins {
     id 'com.android.application' version '8.7.2'
-    id 'org.jetbrains.kotlin.android' version '2.1.20'
+    id 'org.jetbrains.kotlin.android' version '2.3.21'
 }
 
 android {
     namespace "dev.kinetrace"
     compileSdk 35
     testBuildType "silent"
-    androidResources { noCompress += "task" }
+    androidResources { noCompress += ["task", "tflite"] }
     sourceSets.main.assets.srcDir layout.buildDirectory.dir("generated/edgeAssets")
     ndkVersion "27.2.12479018"
     defaultConfig {
         applicationId "dev.kinetrace"
         minSdk 29
         targetSdk 35
-        versionCode 8
+        versionCode 9
         testInstrumentationRunner "dev.kinetrace.MaskBenchmark"
-        versionName "0.8"
+        versionName "0.9"
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
         externalNativeBuild {
             cmake { cppFlags "-std=c++23 -O3 -Wall" }
@@ -40,7 +40,10 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
-    kotlinOptions { jvmTarget = "17" }
+}
+
+kotlin {
+    compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) }
 }
 
 tasks.register("rustRuntime", Exec) {
@@ -50,6 +53,10 @@ tasks.register("rustRuntime", Exec) {
 tasks.named("preBuild").configure { dependsOn "rustRuntime" }
 
 dependencies {
+    implementation("com.google.ai.edge.litert:litert:2.4.2") {
+        exclude group: "com.google.android.play"
+        exclude group: "com.google.android.datatransport"
+    }
     implementation("com.google.mediapipe:tasks-vision:1.5.0") {
         // Models ship in the APK. No asset delivery or telemetry services.
         exclude group: "com.google.android.play"
@@ -68,31 +75,39 @@ def modelHashes = [
 if (!modelHashes.containsKey(resolution)) throw new GradleException("Use -PedgeSize=256 or 512")
 def revision = "0fd2e9a65438efde3af6d948bfc27505b7ff3610"
 def modelUrl = "https://huggingface.co/litert-community/MediaPipe-MaskTracker-EdgeTAM/resolve/${revision}/edgetam_S${resolution}_m2_fp16.task"
-def modelAsset = layout.buildDirectory.file("generated/edgeAssets/edgetam/model.task")
-tasks.register("bundleEdgeTAM") {
-    inputs.property("modelHash", modelHashes[resolution])
-    outputs.file(modelAsset)
-    doLast {
-        def target = modelAsset.get().asFile
-        def cached = new File(gradle.gradleUserHomeDir, "caches/kinetrace/${modelHashes[resolution]}.task")
-        def valid = { File f ->
-            f.isFile() && java.security.MessageDigest.getInstance("SHA-256").digest(f.bytes).encodeHex().toString() == modelHashes[resolution]
+def bundleModel = { name, url, hash, path ->
+    def modelAsset = layout.buildDirectory.file("generated/edgeAssets/${path}")
+    def bundle = tasks.register("bundle${name}") {
+        inputs.property("modelHash", hash)
+        outputs.file(modelAsset)
+        doLast {
+            def target = modelAsset.get().asFile
+            def cached = new File(gradle.gradleUserHomeDir, "caches/kinetrace/${hash}.task")
+            def valid = { File f ->
+                f.isFile() && java.security.MessageDigest.getInstance("SHA-256").digest(f.bytes).encodeHex().toString() == hash
+            }
+            if (!valid(cached)) {
+                if (gradle.startParameter.offline) throw new GradleException("Run the first ${name} build online")
+                cached.parentFile.mkdirs()
+                def tmp = File.createTempFile("model", ".part", cached.parentFile)
+                try {
+                    def conn = new URI(url).toURL().openConnection()
+                    conn.connectTimeout = 15000
+                    conn.readTimeout = 90000
+                    conn.inputStream.withCloseable { input -> tmp.withOutputStream { it << input } }
+                    if (!valid(tmp)) throw new GradleException("Invalid ${name} model checksum")
+                    java.nio.file.Files.move(tmp.toPath(), cached.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                } finally { tmp.delete() }
+            }
+            target.parentFile.mkdirs()
+            java.nio.file.Files.copy(cached.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
         }
-        if (!valid(cached)) {
-            if (gradle.startParameter.offline) throw new GradleException("Run the first EdgeTAM build online")
-            cached.parentFile.mkdirs()
-            def tmp = File.createTempFile("edge", ".part", cached.parentFile)
-            try {
-                def conn = new URI(modelUrl).toURL().openConnection()
-                conn.connectTimeout = 15000
-                conn.readTimeout = 90000
-                conn.inputStream.withCloseable { input -> tmp.withOutputStream { it << input } }
-                if (!valid(tmp)) throw new GradleException("Invalid EdgeTAM model checksum")
-                java.nio.file.Files.move(tmp.toPath(), cached.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-            } finally { tmp.delete() }
-        }
-        target.parentFile.mkdirs()
-        java.nio.file.Files.copy(cached.toPath(), target.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
     }
+    tasks.named("preBuild").configure { dependsOn bundle }
 }
-tasks.named("preBuild").configure { dependsOn "bundleEdgeTAM" }
+
+bundleModel("EdgeTAM", modelUrl, modelHashes[resolution], "edgetam/model.task")
+bundleModel("MagicTouch",
+    "https://storage.googleapis.com/mediapipe-models/interactive_segmenter/magic_touch/float32/1/magic_touch.tflite",
+    "e24338a717c1b7ad8d159666677ef400babb7f33b8ad60c4d96db4ecf694cd25",
+    "magictouch/model.tflite")

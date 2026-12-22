@@ -31,6 +31,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var status: TextView
     private lateinit var videoMode: Switch
     private lateinit var modeHint: TextView
+    private lateinit var tapModes: RadioGroup
+    private var detail = false
     private lateinit var clearTarget: Button
     private lateinit var record: Button
     private lateinit var library: Button
@@ -98,7 +100,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
         stage = FrameLayout(this)
         texture = TextureView(this).apply { surfaceTextureListener = this@MainActivity }
-        overlay = Overlay(this) { box -> handler.post { pending = box } }
+        detail = getPreferences(MODE_PRIVATE).getBoolean("tapDetail",false)
+        overlay = Overlay(this) { box ->
+            // Keep the tap preference with the frame even if the user
+            // switches modes while the mask worker is busy.
+            val prompt = if (detail && !box.drag) box.copy(detail = true) else box
+            handler.post { pending = prompt }
+        }
         stage.addView(texture)
         stage.addView(overlay)
         root.addView(stage, LinearLayout.LayoutParams(0,-1,1f))
@@ -157,6 +165,38 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setPadding(0,dp(10),0,dp(6))
         }
         menu.addView(modeHint)
+        tapModes = RadioGroup(this).apply {
+            orientation = RadioGroup.HORIZONTAL
+            isSaveEnabled = false
+        }
+        fun tapChoice(label: Int, description: Int) = RadioButton(this).apply {
+            id = View.generateViewId()
+            isSaveEnabled = false
+            buttonDrawable = null
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(5).toFloat()
+            }
+            setPadding(0,0,0,0)
+            gravity = Gravity.CENTER
+            setText(label)
+            contentDescription = getString(description)
+            setOnCheckedChangeListener { _, checked -> highlight(checked) }
+            highlight(false)
+            tapModes.addView(this,RadioGroup.LayoutParams(0,-1,1f).apply {
+                setMargins(dp(2),dp(3),dp(2),dp(3))
+            })
+        }
+        val whole = tapChoice(R.string.tap_object,R.string.tap_object_hint)
+        val part = tapChoice(R.string.tap_detail,R.string.tap_detail_hint)
+        tapModes.check(if (detail) part.id else whole.id)
+        tapModes.setOnCheckedChangeListener { _, id ->
+            detail = id == part.id
+            getPreferences(MODE_PRIVATE).edit().putBoolean("tapDetail",detail).apply()
+            lastHint = -1
+            if (selected) Toast.makeText(this,R.string.tap_again,Toast.LENGTH_SHORT).show()
+        }
+        menu.addView(tapModes,LinearLayout.LayoutParams(-1,dp(44)))
         fun button(label: Int, action: () -> Unit) = Button(this).apply {
             setText(label)
             isAllCaps = false
@@ -218,6 +258,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun updateButtons() {
         val video = videoMode.isChecked
+        tapModes.visibility = if (benchmarking || (video && settings.locksStart)) View.GONE else View.VISIBLE
         modeHint.visibility = if (video) View.GONE else View.VISIBLE
         for (control in listOf(record, stabilization, square))
             control.visibility = if (video) View.VISIBLE else View.GONE
@@ -398,7 +439,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         }
     }
 
-    private val poll = object : Runnable {
+    private val poll: Runnable = object : Runnable {
         override fun run() {
             if (handle==0L) return
             Native.awaitImage(handle)
@@ -460,7 +501,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                                     4 -> R.string.draw_box
                                     5 -> R.string.selecting
                                     else -> when {
-                                        !videoMode.isChecked || settings.needsSubject -> R.string.select_subject
+                                        !videoMode.isChecked || settings.needsSubject ->
+                                            if (detail) R.string.tap_detail_hint else R.string.tap_object_hint
                                         !settings.locksStart -> R.string.ready_video
                                         recording -> R.string.start_locked
                                         else -> R.string.ready_lock

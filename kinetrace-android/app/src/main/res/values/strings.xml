@@ -4,7 +4,7 @@
     <string name="tutorial">Watch the KineTrace tutorial</string>
     <string name="chapter_title">%1$d / %2$d   ·   %3$s</string>
     <string name="guide_track">Track a subject</string>
-    <string name="guide_select">Tap a subject or draw a box around it.</string>
+    <string name="guide_select">Choose Object or Detail, then tap your subject or draw a box.</string>
     <string name="guide_follow">The green outline follows your subject. Tracking alone saves no video.</string>
     <string name="guide_stop">Tap Stop tracking to clear the selection.</string>
     <string name="guide_lock">Stabilize without a subject</string>
@@ -73,7 +73,11 @@
     <string name="occluded">Subject briefly hidden</string>
     <string name="lost">Subject lost. Tap to retry.</string>
     <string name="draw_box">Drag to select an area.</string>
-    <string name="select_subject">Tap a subject or drag to select an area.</string>
+    <string name="tap_object">Object</string>
+    <string name="tap_detail">Detail</string>
+    <string name="tap_object_hint">Tap for the whole object or draw a box.</string>
+    <string name="tap_detail_hint">Tap a detail or draw a box around it.</string>
+    <string name="tap_again">Tap again to use the new selection mode.</string>
     <string name="recording_status">● %1$ds\n%2$s</string>
     <string name="error">Something went wrong.</string>
     <string name="camera_permission">Allow camera access in Settings.</string>
