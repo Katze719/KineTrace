@@ -290,7 +290,7 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
     ATrace_endSection();
     y = {e.reduced.data(), e.width / 2, e.height / 2, e.width / 2, 1};
   }
-  float box[4], out[19]{};
+  float box[4], out[25]{};
   if (rgba && env->GetDirectBufferCapacity(rgba) >= y.width * y.height * 4) {
     KtView u{}, v{};
     auto dst = static_cast<uint8_t *>(env->GetDirectBufferAddress(rgba));
@@ -342,7 +342,7 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
     if (frame.count)
       env->SetFloatArrayRegion(stats, 4, 4 * frame.count, frame.tracks);
   }
-  env->SetFloatArrayRegion(result, 0, 19, out);
+  env->SetFloatArrayRegion(result, 0, std::size(out), out);
   return stamp;
 }
 KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_save(JNIEnv *env, jobject,

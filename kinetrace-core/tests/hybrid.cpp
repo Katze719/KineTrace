@@ -171,7 +171,25 @@ void rejectPartialMask() {
   kt_destroy(t);
 }
 
+void confidenceRange() {
+  constexpr int w = 120, h = 80;
+  auto t = kt_create(w, h);
+  kt_hybrid(t);
+  std::array<uint8_t, w * h> pixels;
+  KtView v{pixels.data(), w, h, w, 1};
+  KtBox box{.2f, .25f, .3f, .5f};
+  for (int i = 0; i < 2; i++) {
+    for (int y = 0; y < h; y++)
+      for (int x = 0; x < w; x++)
+        pixels[y * w + x] = 130 + i * 6 + ((x / 6 + y / 6) % 2) * 17;
+    auto r = kt_step(t, v, i * 33333, i == 0 ? &box : nullptr, 0);
+    assert(r.state == 1 && r.confidence > .99f && r.confidence <= 1.f);
+  }
+  kt_destroy(t);
+}
+
 int main() {
+  confidenceRange();
   colorRows();
   debugPlanes();
   rejectPartialMask();

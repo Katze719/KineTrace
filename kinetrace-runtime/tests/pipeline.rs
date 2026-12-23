@@ -376,3 +376,39 @@ fn start_frame_export_matches_preview_when_encoder_skips_and_inserts_frames() {
     assert_eq!(export[4], expected[3]);
     assert!(export[2][4] > 0.12 && export[2][4] < export[3][4] && export[3][4] < 0.18);
 }
+
+#[test]
+fn cinematic_lock_eases_and_respects_output_anchor() {
+    use kinetrace_runtime::stabilization::*;
+    let options = CINEMATIC | (100 << 8) | (40 << 16) | (60 << 24);
+    let mut lock = Stabilizer::new([1920, 1080], [1280, 720], options).unwrap();
+    let mut a = subject(0, 0.5);
+    a.motion = Some([0., 0., 0., 0., 0.4]);
+    assert_eq!(lock.update(0, Some(a)), [0., 0., 1., 1., 0.]);
+    let halfway = lock.update(225000, Some(a));
+    assert!((halfway[2] - 5. / 6.).abs() < 1e-5);
+    let mut b = a;
+    b.box_xywh = [0.46, 0.46, 0.08, 0.08];
+    b.motion = Some([0., 0., 0., 0., 0.5]);
+    let [x, y, w, h, angle] = lock.update(500000, Some(b));
+    assert!((w - 0.8 * 2. / 3.).abs() < 1e-5 && (angle - 0.1).abs() < 1e-5);
+    let (sin, cos) = angle.sin_cos();
+    let dx = 0.5 - x - w / 2.;
+    let dy = 0.5 - y - h / 2.;
+    assert!((0.5 + (dx * cos + dy * sin * 9. / 16.) / w - 0.4).abs() < 1e-5);
+    assert!((0.5 + (dy * cos - dx * sin * 16. / 9.) / h - 0.6).abs() < 1e-5);
+    for i in 0..100 {
+        b.box_xywh[0] = 0.92;
+        b.motion.as_mut().unwrap()[4] = i as f32 * 0.07;
+        let [x, y, w, h, angle] = lock.update(600000 + i * 33333, Some(b));
+        let (s, c) = angle.sin_cos();
+        for u in [-w / 2., w / 2.] {
+            for v in [-h / 2., h / 2.] {
+                assert!((-1e-5..=1.00001).contains(&(x + w / 2. + u * c - v * s * 9. / 16.)));
+                assert!((-1e-5..=1.00001).contains(&(y + h / 2. + v * c + u * s * 16. / 9.)));
+            }
+        }
+    }
+    b.track_id += 1;
+    assert_eq!(lock.update(5000000, Some(b)), [0., 0., 1., 1., 0.]);
+}

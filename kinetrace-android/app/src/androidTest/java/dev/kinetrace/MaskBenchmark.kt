@@ -30,6 +30,7 @@ class MaskBenchmark : Instrumentation() {
             checkStabilization(ctx)
             report.appendLine("Rotation and preview mapping passed")
             checkDebugPreview(ctx,report)
+            checkEffects(ctx,report)
             report.appendLine("Single-stage debug previews passed")
             val start = SystemClock.elapsedRealtime()
             EdgeModel(ctx, gpu).use { model ->

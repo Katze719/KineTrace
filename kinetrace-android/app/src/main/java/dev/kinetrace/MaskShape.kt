@@ -1,6 +1,7 @@
 package dev.kinetrace
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
 import android.graphics.RectF
 import java.nio.ByteBuffer
 
@@ -31,5 +32,24 @@ internal class MaskRenderer {
             if (x in 0 until w && y in 0 until h && source.get(offset+(y*w+x)*4) < 0) region[i] = 1
         }
         return MaskShape(bitmap,floatArrayOf(b.left,b.top,b.width(),b.height()), quality,region,binary)
+    }
+}
+
+// The tracker reports a similarity transform from the last accepted mask
+// to this frame, in upright analysis pixels.
+internal class MaskTransform {
+    private val values = FloatArray(9).apply { this[8] = 1f }
+    private val matrix = Matrix()
+
+    fun at(frame: FloatArray, bitmap: Bitmap, w: Int, h: Int): Matrix {
+        values[0] = frame[13]
+        values[1] = -frame[14]
+        values[2] = frame[15]
+        values[3] = frame[14]
+        values[4] = frame[13]
+        values[5] = frame[16]
+        matrix.setValues(values)
+        matrix.postScale(w.toFloat()/bitmap.width,h.toFloat()/bitmap.height)
+        return matrix
     }
 }

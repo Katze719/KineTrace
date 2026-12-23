@@ -1174,6 +1174,9 @@ KtResult kt_step_debug(KtTracker *t, KtView v, int64_t pts, const KtBox *tap,
               !std::isfinite(tap->w) || !std::isfinite(tap->h)))
     return {};
   auto result = t->step(v, pts, tap, std::clamp(quality, 0, 2), debug);
+  // Normalized correlation can round above one for almost identical
+  // patches. Keep the public confidence within the track format's range.
+  result.confidence = std::clamp(result.confidence, 0.f, 1.f);
   if (debug) {
     debug->vx = result.vx;
     debug->vy = result.vy;

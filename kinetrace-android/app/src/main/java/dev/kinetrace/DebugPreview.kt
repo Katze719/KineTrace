@@ -18,7 +18,8 @@ internal enum class PreviewStage(val label: Int, val nativeCode: Int = 0) {
     BRIGHTNESS(R.string.debug_brightness,3),
     FLOW(R.string.debug_flow,4),
     KALMAN(R.string.debug_kalman,3),
-    MASK(R.string.debug_mask)
+    MASK(R.string.debug_mask),
+    VISION(R.string.live_vision,4)
 }
 
 internal fun Activity.pickDebugView(current: PreviewStage, select: (PreviewStage) -> Unit) {
@@ -50,6 +51,7 @@ internal fun Activity.pickDebugView(current: PreviewStage, select: (PreviewStage
 }
 
 internal class DebugPreview(private val context: Context, val stage: PreviewStage, w: Int, h: Int) {
+    val vision = if (stage == PreviewStage.VISION) LiveVision(context) else null
     private val image = if (stage.nativeCode == 0) null else Bitmap.createBitmap(w,h,Bitmap.Config.ALPHA_8)
     val pixels = image?.let { ByteBuffer.allocateDirect(it.byteCount) }
     val stride = image?.rowBytes ?: 0
@@ -77,7 +79,7 @@ internal class DebugPreview(private val context: Context, val stage: PreviewStag
         }
         // A quiet frame reuses the tracked pose. Keep its last measured
         // vectors until the next real update, including an empty one.
-        if (stage == PreviewStage.FLOW && stats[1] < 0f) {
+        if ((stage == PreviewStage.FLOW || vision != null) && stats[1] < 0f) {
             if (initialized) return
             stats[1] = 0f
         }
@@ -119,7 +121,7 @@ internal class DebugPreview(private val context: Context, val stage: PreviewStag
         }
         val mint = 0xff44f5bf.toInt()
         when (stage) {
-            PreviewStage.FLOW -> {
+            PreviewStage.FLOW, PreviewStage.VISION -> {
                 for (i in 0 until ui[1].toInt()) {
                     val offset = 4+4*i
                     val x = ui[offset+2]*w
@@ -143,6 +145,7 @@ internal class DebugPreview(private val context: Context, val stage: PreviewStag
             }
             else -> Unit
         }
+        if (vision != null) return
         val pad = 8*density
         paint.color = 0xdf0c151d.toInt()
         canvas.drawRoundRect(pad,pad,3*pad+paint.measureText(caption),4.5f*pad,pad/2,pad/2,paint)

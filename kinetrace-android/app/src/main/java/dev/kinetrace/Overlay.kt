@@ -14,13 +14,13 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
     }
     private var down: PointF? = null
     private var drag: RectF? = null
-    private val data = FloatArray(19)
+    private val data = FloatArray(POSE_SIZE)
     private var shape: MaskShape? = null
     private var debug: DebugPreview? = null
     private var selecting: Prompt? = null
     private var uncertain = false
     private val tint = Paint(Paint.FILTER_BITMAP_FLAG)
-    private val pose = Matrix()
+    private val pose = MaskTransform()
     val viewport = Matrix()
     private val inverse = Matrix()
     private val pointer = FloatArray(2)
@@ -28,6 +28,44 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
     var bounds: Rect? = null
         private set
     private var stabilized = false
+    var effects: SubjectEffects? = null
+    private var source: Bitmap? = null
+    private var divider = .5f
+    private var dividing = false
+    private val comparing get() = effects?.options?.let { it.lock && it.compare } == true &&
+        debug == null && stabilized && source != null
+    private val split get() = (bounds?.left ?: 0) + divider*(bounds?.width() ?: width)
+    private val original = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val full = Rect()
+
+    val canSavePhoto get() = source != null && effects?.let {
+        it.options.mode == EffectMode.ECHO && it.backgroundStrength > 0f
+    } == true
+
+    fun actionPhoto(): Bitmap? {
+        val bitmap = source ?: return null
+        val fx = effects ?: return null
+        if (!canSavePhoto) return null
+        val photo = bitmap.copy(Bitmap.Config.ARGB_8888,true)
+        fx.drawPreview(Canvas(photo),data,bitmap)
+        return photo
+    }
+
+    private fun drawComparison(canvas: Canvas) {
+        if (!comparing) return
+        val x = split
+        val r = resources.displayMetrics.density
+        full.set(0,0,width,height)
+        canvas.save()
+        canvas.clipRect(0f,0f,x,height.toFloat())
+        canvas.drawBitmap(source!!,null,full,original)
+        canvas.restore()
+        original.color = Color.WHITE
+        canvas.drawRect(x-r,0f,x+r,height.toFloat(),original)
+        canvas.drawCircle(x,height*.5f,11*r,original)
+        original.color = 0xff0c151d.toInt()
+        canvas.drawRect(x-r,height*.5f-5*r,x+r,height*.5f+5*r,original)
+    }
 
     // Texture, tracking cues and touch input share one source-to-view map.
     fun frameView(frame: FloatArray, live: Boolean, square: Boolean) {
@@ -50,7 +88,6 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
         viewport.invert(inverse)
     }
 
-    private val values = FloatArray(9)
     var sensorTime = 0L
     var realtime = false
     var showCrop = false
@@ -62,16 +99,21 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
 
     fun clearDebug() {
         debug = null
+        source = null
+        effects?.clear()
         shape = null
         invalidate()
     }
 
     fun show(frame: FloatArray, stamp: Long, input: Long, mask: MaskShape?, pending: Prompt?,
-             weak: Boolean, preview: DebugPreview?) {
+             weak: Boolean, preview: DebugPreview?, image: Bitmap? = null) {
         debug = preview
+        source = image
+        effects?.update(stamp/1000,frame,mask?.binary) { image }
         shape = mask
         selecting = pending
         uncertain = weak
+        preview?.vision?.measure(frame,stamp,input,realtime)
         inputTime = input
         frame.copyInto(data)
         sensorTime = stamp
@@ -94,10 +136,22 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
             return false
         }
         if (event.actionMasked==MotionEvent.ACTION_DOWN &&
-            bounds?.contains(event.x.toInt(),event.y.toInt())==false) return false
+            debug?.vision == null && bounds?.contains(event.x.toInt(),event.y.toInt())==false) return false
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            dividing = comparing && abs(event.x-split) < 22*resources.displayMetrics.density
+        }
+        if (dividing) {
+            divider = ((event.x-(bounds?.left ?: 0))/(bounds?.width() ?: width)).coerceIn(.04f,.96f)
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL)
+                dividing = false
+            invalidate()
+            return true
+        }
         pointer[0] = event.x
         pointer[1] = event.y
-        inverse.mapPoints(pointer)
+        if (debug?.stage == PreviewStage.VISION) {
+            if (debug?.vision?.mapTouch(pointer,width,height,down != null) != true) return false
+        } else if (!comparing || event.x >= split) inverse.mapPoints(pointer)
         val p = PointF((pointer[0]/width).coerceIn(0f,1f), (pointer[1]/height).coerceIn(0f,1f))
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> down = p
@@ -135,6 +189,10 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
                 canvas.drawRect(x*width,y*height,(x+w)*width,(y+h)*height,paint)
             }
             debug?.let {
+                if (it.vision != null) {
+                    it.vision.draw(canvas,width,height,data,shape,source,effects,it,viewport,bounds,drag)
+                    return
+                }
                 it.draw(canvas,width,height,data,shape,locked = !isEnabled)
                 drag?.let { r -> rect(r.left,r.top,r.width(),r.height(),Color.CYAN) }
                 return
@@ -147,11 +205,20 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
                 canvas.restore()
             }
             bounds?.let { canvas.clipRect(it) }
+            val layer = canvas.save()
             canvas.concat(viewport)
+            effects?.let { fx ->
+                canvas.save()
+                canvas.scale(width.toFloat()/fx.w,height.toFloat()/fx.h)
+                fx.drawPreview(canvas,data,source)
+                canvas.restore()
+            }
             val point = selecting
             val bitmap = shape?.bitmap
             val mint = 0xff44f5bf.toInt()
             val color = if (data[8]==1f && !uncertain) mint else 0xffffce58.toInt()
+            val showCue = effects == null || data[8] == 2f ||
+                (effects?.options?.needsMask == true && shape?.binary == null)
             if (point != null) {
                 val r = resources.displayMetrics.density
                 paint.color = mint
@@ -160,19 +227,16 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
                 canvas.drawCircle(point.x*width,point.y*height,r*3,paint)
                 paint.style = Paint.Style.STROKE
                 postInvalidateOnAnimation()
-            } else if (data[8]==1f || data[8]==2f) {
+            } else if (showCue && (data[8]==1f || data[8]==2f)) {
                 if (bitmap == null) rect(data[0],data[1],data[2],data[3],color)
                 else {
-                    values[0]=data[13]; values[1]=-data[14]; values[2]=data[15]
-                    values[3]=data[14]; values[4]=data[13]; values[5]=data[16]
-                    values[8]=1f
-                    pose.setValues(values)
-                    pose.postScale(width.toFloat()/bitmap.width,height.toFloat()/bitmap.height)
                     tint.color = color
-                    canvas.drawBitmap(bitmap,pose,tint)
+                    canvas.drawBitmap(bitmap,pose.at(data,bitmap,width,height),tint)
                 }
             }
             drag?.let { rect(it.left,it.top,it.width(),it.height(), Color.CYAN) }
+            canvas.restoreToCount(layer)
+            drawComparison(canvas)
         } finally {
             Trace.endSection()
             canvas.restoreToCount(saved)

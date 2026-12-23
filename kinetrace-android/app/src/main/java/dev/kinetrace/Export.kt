@@ -79,8 +79,16 @@ internal class Export(private val context: Context) {
     private var transformer: Transformer? = null
     private var cancelled = false
     private var temp: File? = null
+    private var effects: EffectRecording? = null
 
-    fun start(clip: Clip, square: Boolean, options: Int, done: (Throwable?) -> Unit) {
+    fun start(clip: Clip, square: Boolean, options: Int, capture: EffectRecording? = null,
+              finished: (Throwable?) -> Unit) {
+        effects = capture
+        fun done(error: Throwable?) {
+            effects?.close()
+            effects = null
+            finished(error)
+        }
         val staging = File(clip.dir, "render-${System.nanoTime()}.tmp.mp4")
         temp = staging
         thread(name = "kt-path") {
@@ -88,8 +96,9 @@ internal class Export(private val context: Context) {
             main.post {
                 if (cancelled) return@post
                 runCatching {
+                    val passes = listOfNotNull(capture?.let { EffectExport(it) },path.getOrThrow())
                     val item = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(clip.original)))
-                        .setEffects(Effects(emptyList(), listOf(path.getOrThrow()))).build()
+                        .setEffects(Effects(emptyList(),passes)).build()
                     transformer = Transformer.Builder(context).addListener(object : Transformer.Listener {
                         override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                             if (exportResult.videoFrameCount > 0 && staging.renameTo(clip.rendered(square))) {
@@ -113,6 +122,8 @@ internal class Export(private val context: Context) {
     fun cancel() {
         cancelled = true
         transformer?.cancel()
+        effects?.close()
+        effects = null
         temp?.delete()
     }
 }

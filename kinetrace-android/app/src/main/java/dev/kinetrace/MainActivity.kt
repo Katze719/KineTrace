@@ -37,6 +37,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var library: Button
     private lateinit var demo: Button
     private lateinit var debugButton: Button
+    private lateinit var effectsButton: Button
+    private lateinit var visionButton: Button
+    private lateinit var photoButton: Button
+    private var effect = EffectSettings()
+    private var framing = Stabilization(Stabilization.FULL,false)
+    private var savingPhoto = false
+    @Volatile private var previewColor: PreviewColor? = null
+    private var effectRecording: EffectRecording? = null
     private var previewStage = PreviewStage.CAMERA
     private var debugSize = Size(0,0)
     @Volatile private var debugPreview: DebugPreview? = null
@@ -69,7 +77,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private var size = Size(0,0)
     private var thermal = 0
     private var lastThermal = 0L
-    private val result = FloatArray(19)
+    private val result = FloatArray(POSE_SIZE)
     private var started = 0L
     private var lastImage = 0L
     private var test: DeviceRun? = null
@@ -91,6 +99,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         settings = Stabilization.load(this)
+        framing = settings
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val root = LinearLayout(this).apply {
             setBackgroundColor(0xff0c151d.toInt())
@@ -150,9 +159,6 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             setOnCheckedChangeListener { _, video ->
                 this@MainActivity.overlay.showCrop = video
                 lastHint = -1
-                handler.post {
-                    if (handle!=0L) Native.preview(handle,!video,false)
-                }
                 configureFraming()
                 updateButtons()
                 if (video && BuildConfig.SOUND && !allowed(RECORD_AUDIO))
@@ -216,7 +222,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             if (!videoMode.isChecked || !active) return@button
             busy = true
             updateButtons()
-            if (recording) handler.post { finishClip(true) } else handler.post { beginClip() }
+            if (recording) handler.post { finishClip(true) } else {
+                val chosen = effect
+                val analysis = debugSize
+                handler.post { beginClip(chosen,analysis) }
+            }
         }
         stabilization = button(R.string.stabilization) {
             showStabilization(settings) {
@@ -225,6 +235,35 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 configureFraming()
                 updateButtons()
             }
+        }
+        effectsButton = button(R.string.effects) {
+            showEffects(effect) {
+                effect = it
+                if (previewStage != PreviewStage.VISION) previewStage = PreviewStage.CAMERA
+                lastHint = -1
+                configureFraming()
+                configureDebug()
+            }
+        }
+        photoButton = button(R.string.effect_photo) {
+            val photo = overlay.actionPhoto() ?: return@button
+            savingPhoto = true
+            photoButton.isEnabled = false
+            kotlin.concurrent.thread(name = "kt-photo") {
+                val error = runCatching { saveActionPhoto(photo) }.exceptionOrNull()
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        savingPhoto = false
+                        if (error == null) Toast.makeText(this,R.string.photo_saved,Toast.LENGTH_SHORT).show()
+                        else message(error)
+                        updateButtons()
+                    }
+                }
+            }
+        }
+        visionButton = button(R.string.live_vision) {
+            previewStage = if (previewStage == PreviewStage.VISION) PreviewStage.CAMERA else PreviewStage.VISION
+            configureDebug()
         }
         square = CheckBox(this).apply {
             setText(R.string.square)
@@ -254,15 +293,24 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val mode = if (benchmarking) PreviewStage.CAMERA else previewStage
         debugPreview = if (mode == PreviewStage.CAMERA) null
             else DebugPreview(this,mode,debugSize.width,debugSize.height)
-        handler.post { masks?.keepBinary = mode == PreviewStage.MASK }
+        val vision = mode == PreviewStage.VISION
+        val showEffect = !benchmarking && effect.active && (vision || mode == PreviewStage.CAMERA)
+        overlay.effects = if (showEffect) SubjectEffects(effect,debugSize.width,debugSize.height) else null
+        previewColor = if (vision || showEffect && effect.needsColor)
+            PreviewColor(debugSize.width,debugSize.height) else null
+        val binary = vision || mode == PreviewStage.MASK || effect.needsMask
+        handler.post { masks?.keepBinary = binary }
         updateButtons()
     }
 
     private fun configureFraming() {
-        val options = settings.options
-        val isSquare = square.isChecked
-        val locked = videoMode.isChecked && settings.locksStart
+        framing = effect.framing(settings)
+        val options = framing.options
+        val isSquare = videoMode.isChecked && square.isChecked
+        val locked = videoMode.isChecked && framing.locksStart
+        val simplePreview = !videoMode.isChecked && !effect.active
         overlay.isEnabled = !locked
+        overlay.effects?.clear()
         if (locked) selected = false
         handler.post {
             if (locked) {
@@ -270,18 +318,21 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 masks?.clear()
                 if (handle!=0L) Native.clearTarget(handle)
             }
-            if (handle!=0L) Native.format(handle,isSquare,options)
+            if (handle!=0L) {
+                Native.preview(handle,simplePreview,false)
+                Native.format(handle,isSquare,options)
+            }
         }
     }
 
     private fun updateButtons() {
         val video = videoMode.isChecked
-        tapModes.visibility = if (benchmarking || (video && settings.locksStart)) View.GONE else View.VISIBLE
-        modeHint.visibility = if (video) View.GONE else View.VISIBLE
+        tapModes.visibility = if (benchmarking || (video && framing.locksStart)) View.GONE else View.VISIBLE
+        modeHint.visibility = if (video || effect.mode == EffectMode.ECHO) View.GONE else View.VISIBLE
         for (control in listOf(record, stabilization, square))
             control.visibility = if (video) View.VISIBLE else View.GONE
         record.setText(if (recording) R.string.stop_recording else R.string.record)
-        record.isEnabled = video && !busy && (recording || (ready && (selected || !settings.needsSubject) && canRecord))
+        record.isEnabled = video && !busy && (recording || (ready && (selected || !framing.needsSubject) && canRecord))
         val free = !recording && !busy
         clearTarget.visibility = if (!video && ready && lastHint>0 && !benchmarking) View.VISIBLE else View.GONE
         clearTarget.highlight(false)
@@ -289,13 +340,25 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         demo.isEnabled = free && !benchmarking
         demo.highlight(false)
         record.highlight(true,recording)
-        stabilization.isEnabled = video && free
+        effectsButton.isEnabled = ready && free && !benchmarking
+        effectsButton.setText(when {
+            effect.lock -> R.string.short_lock
+            effect.active -> effect.mode.label
+            else -> R.string.effects
+        })
+        effectsButton.highlight(effect.active)
+        photoButton.visibility = if (effect.mode == EffectMode.ECHO && !video) View.VISIBLE else View.GONE
+        photoButton.isEnabled = ready && !savingPhoto && overlay.canSavePhoto
+        photoButton.highlight(false)
+        visionButton.isEnabled = ready && !busy && !benchmarking
+        visionButton.highlight(previewStage == PreviewStage.VISION)
+        stabilization.isEnabled = video && free && !effect.lock
         stabilization.highlight(false)
         square.isEnabled = video && free
         library.isEnabled = free && !benchmarking
         library.highlight(false)
         debugButton.isEnabled = ready && !busy && !benchmarking
-        debugButton.highlight(debugPreview != null)
+        debugButton.highlight(debugPreview != null && previewStage != PreviewStage.VISION)
     }
 
     private fun message(e: Throwable) {
@@ -346,7 +409,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         selected = false
         overlay.sensorTime = 0L
         debugPreview = null
+        previewColor = null
         overlay.clearDebug()
+        overlay.effects = null
         updateButtons()
         handler.post {
             handler.removeCallbacks(waitForImage)
@@ -369,9 +434,10 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         if (!active || player!=null || !allowed(CAMERA) || opened!=null) return
         opened = surface
         val displayDegrees = texture.display.rotation * 90
-        val isSquare = square.isChecked
         val video = videoMode.isChecked
-        val options = settings.options
+        val isSquare = video && square.isChecked
+        val simplePreview = !video && !effect.active
+        val options = framing.options
         handler.post {
             try {
                 test = DeviceRun.consume(this)
@@ -419,7 +485,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 }
                 check(handle!=0L) { getString(R.string.unsupported_streams) }
                 val measure = !video && test?.preview == true
-                check(Native.preview(handle,!video,measure))
+                check(Native.preview(handle,simplePreview || measure,measure))
                 Native.format(handle,isSquare,options)
                 val analysis = checkNotNull(analysisSize)
                 val divisor = if (analysis.width >= 960) 2 else 1
@@ -493,11 +559,17 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val inputTime = SystemClock.elapsedRealtimeNanos()
             val pixels = masks?.acquire(now,pending,thermal)
             val stage = debugPreview
-            val publish = frames.canPublish(stage)
+            val color = previewColor
+            val publish = frames.canPublish(stage,color)
+            val rgb = if (publish) color?.pixels else null
             val debug = if (publish) stage else null
             val stamp = trace("camera poll") {
-                Native.poll(handle,pending?.box,thermal,result,pixels,
+                Native.poll(handle,pending?.box,thermal,result,pixels ?: rgb,
                     debug?.stage?.nativeCode ?: 0,debug?.pixels,debug?.stride ?: 0,debug?.stats)
+            }
+            if (stamp > 0 && result[18] != 0f && rgb != null && pixels != null) {
+                rgb.clear()
+                rgb.put(pixels.duplicate().apply { clear() })
             }
             masks?.submit(pixels,stamp,pending,result,thermal,now)
             if (stamp>0) {
@@ -505,6 +577,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 pending = null
                 lastImage = now
                 recorder?.let { writer ->
+                    effectRecording?.append(stamp,result,masks?.shape?.binary)
                     test?.observe((now-started).coerceAtLeast(0),writer,thermal,result)
                     if (thermal>=PowerManager.THERMAL_STATUS_CRITICAL || destLowSpace(now)) {
                         test?.report("early stop thermal=$thermal or low storage")
@@ -512,7 +585,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     }
                 }
                 val queued = publish && frames.offer(result,stamp,inputTime,(now-started)/1000,
-                    masks?.shape,masks?.selecting,masks?.uncertain == true,debug)
+                    masks?.shape,masks?.selecting,masks?.uncertain == true,debug,color)
                 masks?.pace?.preview(queued)
                 if (queued) overlay.postOnAnimation(renderPreview)
             } else if (now-lastImage>4000) {
@@ -526,21 +599,28 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private val renderPreview = Runnable {
         val frame = frames.take()
         val debug = frame.debug
-        if (!active || !ready || debug !== debugPreview) return@Runnable
+        if (!active || !ready || debug !== debugPreview || frame.color !== previewColor) return@Runnable
         val displayFrame = frame.pose
-        val stabilized = debug == null && videoMode.isChecked && settings.live &&
-            (!settings.needsSubject || displayFrame[8]!=0f)
-        overlay.frameView(displayFrame,stabilized,square.isChecked)
+        val vision = debug?.stage == PreviewStage.VISION
+        val stabilized = (debug == null || vision) && (effect.lock || videoMode.isChecked && (framing.live || vision)) &&
+            (!framing.needsSubject || displayFrame[8]!=0f)
+        overlay.frameView(displayFrame,stabilized,videoMode.isChecked && square.isChecked)
         if (stabilized || transformed) {
             previewMatrix.setConcat(overlay.viewport,orientation)
-            texture.clipBounds = overlay.bounds
+            texture.clipBounds = if (vision) null else overlay.bounds
             texture.setTransform(previewMatrix)
             transformed = stabilized
         }
-        overlay.show(displayFrame,frame.stamp,frame.inputTime,frame.mask,frame.selecting,frame.uncertain,debug)
-        val state = if (frame.selecting!=null) 5 else displayFrame[8].toInt()
-        val ok = state==1 || state==2
-        val refresh = selected!=ok || state!=lastHint
+        val image = if (displayFrame[18] == 1f) frame.color?.bitmap else null
+        overlay.show(displayFrame,frame.stamp,frame.inputTime,frame.mask,frame.selecting,frame.uncertain,debug,image)
+        val state = when {
+            frame.selecting != null -> 5
+            displayFrame[8] == 1f && effect.needsMask && frame.mask?.binary == null -> 6
+            else -> displayFrame[8].toInt()
+        }
+        val ok = state==1 || state==2 || state==6
+        val refresh = selected!=ok || state!=lastHint ||
+            (effect.mode == EffectMode.ECHO && !savingPhoto && photoButton.isEnabled != overlay.canSavePhoto)
         selected=ok
         val second = if (recording) frame.elapsed else -1L
         if (!busy && (state != lastHint || second != lastSecond)) {
@@ -552,10 +632,11 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 3 -> R.string.lost
                 4 -> R.string.draw_box
                 5 -> R.string.selecting
+                6 -> R.string.effect_mask_wait
                 else -> when {
-                    !videoMode.isChecked || settings.needsSubject ->
+                    !videoMode.isChecked || framing.needsSubject ->
                         if (detail) R.string.tap_detail_hint else R.string.tap_object_hint
-                    !settings.locksStart -> R.string.ready_video
+                    !framing.locksStart -> R.string.ready_video
                     recording -> R.string.start_locked
                     else -> R.string.ready_lock
                 }
@@ -574,12 +655,14 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         return folder.usableSpace < 1024L*1024*1024
     }
 
-    private fun beginClip() {
+    private fun beginClip(chosen: EffectSettings, analysis: Size) {
         if (recorder!=null || test?.preview == true) return
         val dest = Clip(File(folder,System.currentTimeMillis().toString()))
         var writer: Recorder? = null
         try {
             check(handle!=0L && dest.dir.mkdirs())
+            if (chosen.needsMask || chosen.mode == EffectMode.TRAILS)
+                effectRecording = EffectRecording(cacheDir,chosen,analysis.width,analysis.height)
             writer = Recorder(File(dest.dir,"capture.tmp.mp4"))
             val input = writer.prepare(size,BuildConfig.SOUND && allowed(RECORD_AUDIO))
             check(Native.configure(handle,input)) { getString(R.string.unsupported_recording) }
@@ -591,9 +674,16 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 it.report("recording ${dest.dir.name} size=$size")
                 handler.postDelayed(timedStop,it.seconds*1000L+200)
             }
-            runOnUiThread { busy=false; recording=true; updateButtons() }
+            runOnUiThread {
+                overlay.effects?.clear()
+                busy=false
+                recording=true
+                updateButtons()
+            }
         } catch (e: Exception) {
             if (handle!=0L) Native.configure(handle,null)
+            effectRecording?.close()
+            effectRecording = null
             writer?.release()
             test?.report("start error ${e.javaClass.simpleName}")
             runOnUiThread { busy=false; updateButtons(); message(e) }
@@ -604,6 +694,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         handler.removeCallbacks(timedStop)
         val writer = recorder ?: return
         val dest = current!!
+        val capture = effectRecording
+        effectRecording = null
         recorder = null
         try {
             Native.configure(handle,null)
@@ -611,6 +703,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             check(File(dest.dir,"capture.tmp.mp4").renameTo(dest.original))
             test?.report("video frames=${writer.frameCount} gaps=${writer.gaps} duration_us=$last")
             check(Native.save(handle,dest.track.path,base,last)) { getString(R.string.track_missing) }
+            capture?.finish(base)
             val run = test
             if (run!=null) dest.stats.copyTo(File(filesDir,"analysis.csv"),overwrite=true)
             test = null
@@ -618,26 +711,28 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             runOnUiThread {
                 recording = false
                 busy = false
-                if (active && (run?.seconds ?: 0) in 1..60) render(dest,run)
-                else if (active && auto && run==null) render(dest)
+                if (active && (run?.seconds ?: 0) in 1..60) render(dest,capture,run)
+                else if (active && auto && run==null) render(dest,capture)
                 else {
+                    capture?.close()
                     updateButtons()
                     if (run!=null) finish()
                 }
             }
         } catch (e: Exception) {
+            capture?.close()
             test?.report("finish error ${e.javaClass.simpleName}")
             runOnUiThread { recording=false; busy=false; updateButtons(); message(e) }
         }
     }
 
-    private fun render(dest: Clip, run: DeviceRun? = null) {
+    private fun render(dest: Clip, capture: EffectRecording?, run: DeviceRun? = null) {
         busy = true
         updateButtons()
         lastHint = -1
         status.setText(R.string.exporting)
         export = Export(this).also {
-            it.start(dest,square.isChecked,settings.options) { error ->
+            it.start(dest,square.isChecked,framing.options,capture) { error ->
                 busy = false
                 export = null
                 updateButtons()

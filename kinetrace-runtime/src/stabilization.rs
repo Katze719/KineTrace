@@ -13,10 +13,22 @@ pub const ZOOM: u32 = 8;
 pub const CAMERA_ROLL: u32 = 16;
 pub const SUBJECT_ROLL: u32 = 32;
 pub const START_FRAME: u32 = 64;
+// Bits 8..15, 16..23 and 24..31 hold intensity and output anchor x/y (%).
+pub const CINEMATIC: u32 = 128;
+
+#[derive(Clone, Copy)]
+struct SubjectReference {
+    id: u64,
+    time: i64,
+    angle: f32,
+    size: f32,
+}
 
 #[derive(Clone)]
 pub struct Stabilizer {
     camera: Camera,
+    cinematic: Option<SubjectReference>,
+    crop: [f32; 2],
     source: [f32; 2],
     flags: u32,
     last: Option<(i64, [f32; 5])>,
@@ -39,6 +51,8 @@ impl Stabilizer {
         }
         Ok(Self {
             camera,
+            cinematic: None,
+            crop: std::array::from_fn(|i| crop[i] as f32 / source[i] as f32),
             source: source.map(|x| x as f32),
             flags,
             last: None,
@@ -92,7 +106,68 @@ impl Stabilizer {
         })
     }
 
+    // Ease from the full frame into a subject-relative view. Measure the
+    // anchor in output space, then rotate its offset back into source pixels.
+    fn cinematic_crop(&mut self, time: i64, sample: Option<Sample>) -> [f32; 5] {
+        let [w, h] = self.crop;
+        let full = 1. / w.max(h);
+        let centered = [
+            (1. - w * full) * 0.5,
+            (1. - h * full) * 0.5,
+            w * full,
+            h * full,
+            0.,
+        ];
+        let Some(subject) = sample.filter(|s| matches!(s.state, State::Tracked | State::Predicted))
+        else {
+            self.cinematic = None;
+            return centered;
+        };
+        let [x, y, bw, bh] = subject.box_xywh;
+        let size = (bw * bh).sqrt().max(0.001);
+        let angle = subject.motion.map_or(0., |m| m[4]);
+        if self.cinematic.is_none_or(|r| r.id != subject.track_id) {
+            if subject.state != State::Tracked {
+                return centered;
+            }
+            self.cinematic = Some(SubjectReference {
+                id: subject.track_id,
+                time,
+                angle,
+                size,
+            });
+        }
+        let reference = self.cinematic.unwrap();
+        let percent = |shift: u32| ((self.flags >> shift) & 255).min(100) as f32 * 0.01;
+        let t = ((time - reference.time) as f32 / 450_000.).clamp(0., 1.);
+        let mix = percent(8) * t * t * (3. - 2. * t);
+        let roll = (angle - reference.angle) * mix;
+        let (sin, cos) = roll.sin_cos();
+        let [sw, sh] = self.source;
+        let aspect = sw / sh;
+        let extent_x = cos.abs() * w + sin.abs() * h / aspect;
+        let extent_y = sin.abs() * w * aspect + cos.abs() * h;
+        let zoom = (size / reference.size).clamp(0.5, full);
+        let scale = (full + mix * (zoom - full)).min(1. / extent_x.max(extent_y));
+        let ax = (percent(16) - 0.5) * w * scale;
+        let ay = (percent(24) - 0.5) * h * scale;
+        let cx = 0.5 + mix * (x + bw * 0.5 - 0.5 - cos * ax + sin * ay / aspect);
+        let cy = 0.5 + mix * (y + bh * 0.5 - 0.5 - sin * ax * aspect - cos * ay);
+        let mx = (extent_x * scale * 0.5).min(0.5);
+        let my = (extent_y * scale * 0.5).min(0.5);
+        [
+            cx.clamp(mx, 1. - mx) - w * scale * 0.5,
+            cy.clamp(my, 1. - my) - h * scale * 0.5,
+            w * scale,
+            h * scale,
+            roll,
+        ]
+    }
+
     pub fn update(&mut self, time: i64, sample: Option<Sample>) -> [f32; 5] {
+        if self.flags & CINEMATIC != 0 {
+            return self.cinematic_crop(time, sample);
+        }
         let motion = sample.and_then(|s| s.motion);
         let lock = self.flags & SUBJECT_ROLL != 0;
         let follow = self.flags & FOLLOW != 0 || lock;

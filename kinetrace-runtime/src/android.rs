@@ -265,7 +265,7 @@ pub unsafe extern "C" fn live_frame(
     age: i64,
     tap: *const Rect,
     thermal: i32,
-    out: &mut [f32; 18],
+    out: &mut [f32; 25],
     debug: *mut c_void,
 ) -> bool {
     let start = Instant::now();
@@ -377,6 +377,10 @@ pub unsafe extern "C" fn live_frame(
     out[..4].copy_from_slice(&sample.box_xywh);
     out[4..8].copy_from_slice(&crop[..4]);
     out[17] = crop[4];
+    // Slot 18 belongs to the JNI converter. Cumulative motion survives
+    // coalescing of multiple analysis frames into one preview callback.
+    out[19..23].copy_from_slice(&live.motion);
+    out[23..25].copy_from_slice(&sample.velocity);
     out[8] = sample.state as u8 as f32;
     out[9] = sample.confidence;
     out[10] = quality as f32;
