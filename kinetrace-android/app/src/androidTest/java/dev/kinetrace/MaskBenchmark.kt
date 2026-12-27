@@ -14,8 +14,16 @@ import kotlin.math.abs
 @androidx.media3.common.util.UnstableApi
 class MaskBenchmark : Instrumentation() {
     private var gpu = false
+    private var timing = false
+    private var tracking = false
+    private var replay: String? = null
+    private var video = false
     override fun onCreate(arguments: Bundle?) {
         gpu = arguments?.getString("gpu") == "true"
+        timing = arguments?.getString("timing") == "true"
+        tracking = arguments?.getString("tracking") == "true"
+        replay = arguments?.getString("replay")
+        video = arguments?.getString("video") == "true"
         start()
     }
 
@@ -23,6 +31,10 @@ class MaskBenchmark : Instrumentation() {
         val report = StringBuilder()
         val result = runCatching {
             val ctx = targetContext
+            replay?.let { return@runCatching trackingReplay(ctx,report,it == "adaptive") }
+            if (tracking) return@runCatching trackingDrawTimes(report)
+            if (video) return@runCatching videoTimings(ctx,report)
+            if (timing) return@runCatching effectTimings(ctx,report)
             checkMaskCadence(ctx,report)
             checkFrameRates()
             checkRecordings(ctx)

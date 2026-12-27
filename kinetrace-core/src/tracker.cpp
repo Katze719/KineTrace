@@ -182,7 +182,24 @@ struct Hybrid {
       // Separate the clamped last pixel so packed camera rows vectorize.
       const int last = v.width - 1;
       if (v.pixel == 1) {
-        for (int x = 0; x < last; ++x)
+        int x = 0;
+#if defined(__ARM_NEON) && !defined(KT_REFERENCE)
+        // The high half of a doubling multiply shifts by 15. Splitting
+        // seven input bits between the operands gives the exact Q8 gain,
+        // without overflowing a 16-bit intermediate on bright pixels.
+        const auto factor = vdupq_n_s16(gain << 4);
+        for (; x + 8 <= last; x += 8) {
+          auto sums = vaddl_u8(vld1_u8(row + x + 1), vld1_u8(below + x));
+          sums = vmlal_u8(sums, vld1_u8(row + x), vdup_n_u8(2));
+          auto smooth = vrshrq_n_u16(sums, 2);
+          if (noise)
+            vst1_u8(noise + x, vmovn_u16(smooth));
+          auto scaled = vqdmulhq_s16(
+              vreinterpretq_s16_u16(vshlq_n_u16(smooth, 3)), factor);
+          vst1_u8(dst + x, vqmovun_s16(scaled));
+        }
+#endif
+        for (; x < last; ++x)
           filter(x, x, x + 1);
       } else {
         for (int x = 0; x < last; ++x)
@@ -261,6 +278,40 @@ float sample(KtView v, Point p) {
 template <int R> void samplePatch(KtView v, Point c, float *out) {
   int x = int(c.x), y = int(c.y);
   float u = c.x - x, t = c.y - y;
+#if defined(__aarch64__) && !defined(KT_REFERENCE)
+  // Reuse horizontal interpolation across adjacent patch rows. A 7x7
+  // patch reads exactly eight bytes per row, including its right neighbor.
+  static_assert(R == 3 || R == 4);
+  auto horizontal = [&](const uint8_t *row) {
+    auto pixels = vmovl_u8(vld1_u8(row));
+    auto lo = vcvtq_f32_u32(vmovl_u16(vget_low_u16(pixels)));
+    auto hi = vcvtq_f32_u32(vmovl_high_u16(pixels));
+    auto next = vextq_f32(lo, hi, 1);
+    auto tail = vextq_f32(hi, hi, 1);
+    if constexpr (R == 4)
+      tail = vsetq_lane_f32(row[8], tail, 3);
+    return float32x4x2_t{{lo * (1 - u) + next * u, hi * (1 - u) + tail * u}};
+  };
+  auto row = v.data + (y - R) * v.row + x - R;
+  auto top = horizontal(row);
+  for (int j = 0; j < 2 * R + 1; j++) {
+    auto below = horizontal(row + v.row);
+    auto left = top.val[0] * (1 - t) + below.val[0] * t;
+    auto right = top.val[1] * (1 - t) + below.val[1] * t;
+    vst1q_f32(out, left);
+    if constexpr (R == 3) {
+      vst1q_f32(out + 3, vextq_f32(left, right, 3));
+    } else {
+      vst1q_f32(out + 4, right);
+      auto r = row + v.row;
+      out[8] = (row[8] * (1 - u) + row[9] * u) * (1 - t) +
+               (r[8] * (1 - u) + r[9] * u) * t;
+    }
+    out += 2 * R + 1;
+    row += v.row;
+    top = below;
+  }
+#else
   for (int j = -R; j <= R; ++j) {
     auto s = v.data + (y + j) * v.row + x;
     auto r = s + v.row;
@@ -268,6 +319,7 @@ template <int R> void samplePatch(KtView v, Point c, float *out) {
       *out++ = (s[i] * (1 - u) + s[i + 1] * u) * (1 - t) +
                (r[i] * (1 - u) + r[i + 1] * u) * t;
   }
+#endif
 }
 bool exactOffsets(Point c, float r) {
   return (c.x + r) - r == c.x && (c.y + r) - r == c.y;
@@ -427,7 +479,8 @@ struct Features {
             if (hybrid && hybrid->accepted >= 0 &&
                 !hybrid->mask.contains(i, j, hybrid->pose))
               continue;
-            float xx = 0, xy = 0, yy = 0;
+            // Nine 8-bit gradient products fit exactly in an int and a float.
+            int xx = 0, xy = 0, yy = 0;
             for (int y = j - 1; y <= j + 1; y++)
               for (int x = i - 1; x <= i + 1; x++) {
                 int u = at(v, x + 1, y) - at(v, x - 1, y),
@@ -436,8 +489,8 @@ struct Features {
                 xy += u * w;
                 yy += w * w;
               }
-            float val =
-                xx + yy - std::sqrt((xx - yy) * (xx - yy) + 4 * xy * xy);
+            const float diff = xx - yy, cross = xy;
+            float val = xx + yy - std::sqrt(diff * diff + 4 * cross * cross);
             if (val > score) {
               score = val;
               best = {float(i), float(j)};
@@ -641,7 +694,7 @@ struct Anchor {
   static constexpr int side = 15;
   std::array<Point, side * side> offsets;
   std::array<int, side * side> values;
-  float contrast;
+  float contrast, sumValues, sumSquares;
   void capture(KtView v, Point center, Point size) {
     float sum = 0, sq = 0;
     for (int i = 0; i < side * side; i++) {
@@ -654,6 +707,8 @@ struct Anchor {
       sq += value * value;
     }
     float n = side * side;
+    sumValues = sum;
+    sumSquares = sq;
     contrast = std::sqrt(std::max(0.f, sq / n - sum * sum / n / n));
   }
   // All coarse candidates at a given y share the same 15 source rows.
@@ -668,16 +723,33 @@ struct Anchor {
   }
 
   float correlation(KtView v, Point center, Motion rotation = {}) const {
-    float x = 0, y = 0, xx = 0, yy = 0, xy = 0;
-    for (int i = 0; i < side * side; i++) {
-      auto p = center + rotation.linear(offsets[i]);
-      float a = values[i], b = edge(v, int(p.x), int(p.y));
-      x += a;
-      y += b;
-      xx += a * a;
-      yy += b * b;
-      xy += a * b;
+    // Each sum is bounded by 225 * 255^2, so the integer accumulators
+    // preserve every bit of the former single-precision sums.
+    int sum = 0, squares = 0, products = 0;
+    if (rotation.a == 1.f && rotation.b == 0.f) {
+      auto source = rows(v, center.y);
+      int columns[side];
+      for (int i = 0; i < side; i++)
+        columns[i] =
+            std::clamp(int(center.x + offsets[i].x), 0, v.width - 1) * v.pixel;
+      for (int j = 0; j < side; ++j)
+        for (int i = 0; i < side; ++i) {
+          int pixel = source[j][columns[i]];
+          sum += pixel;
+          squares += pixel * pixel;
+          products += values[j * side + i] * pixel;
+        }
+    } else {
+      for (int i = 0; i < side * side; i++) {
+        auto p = center + rotation.linear(offsets[i]);
+        int pixel = edge(v, int(p.x), int(p.y));
+        sum += pixel;
+        squares += pixel * pixel;
+        products += values[i] * pixel;
+      }
     }
+    const float x = sumValues, xx = sumSquares, y = sum, yy = squares,
+                xy = products;
     constexpr float n = side * side;
     float vx = xx - x * x / n, vy = yy - y * y / n;
     if (vx < n * 9 || vy < n * 9)
@@ -858,7 +930,7 @@ struct KtTracker {
     frames = 0;
   }
   std::optional<Point> search(KtView src, Point expected, float dt,
-                              int quality) {
+                              int quality, float &score) {
     int radius = int(std::min(w * .25f, 8 + w * .35f * dt));
     if (hybrid)
       radius = std::min(radius, 64);
@@ -896,6 +968,7 @@ struct KtTracker {
       }
     if (best <= .66f)
       return {};
+    score = best;
     return refined;
   }
   // Compare to the last full update, not the last preview. This bounds
@@ -989,6 +1062,7 @@ struct KtTracker {
     else if (state != 4) {
       frames++;
       std::optional<Point> measured;
+      float score = 0;
       if (state == 1 && dt <= .25f) {
         auto d =
             features.displacement(previous, current, velocity * dt,
@@ -996,7 +1070,8 @@ struct KtTracker {
         if (d &&
             (*d - velocity * dt).squared() < std::pow(4 + dt * w * .9f, 2)) {
           auto q = bound(center + *d);
-          if (matchAt(src, q, change) > .56f)
+          score = matchAt(src, q, change);
+          if (score > .56f)
             measured = q;
         }
       }
@@ -1005,12 +1080,12 @@ struct KtTracker {
         auto guess = velocity * std::min(dt, .55f);
         if (hybrid && state == 1 && quality < 2)
           guess = video ? hybrid->background.offset : background(guess);
-        measured = search(src, bound(center + guess), dt, quality);
+        measured = search(src, bound(center + guess), dt, quality, score);
       }
       if (measured) {
         Point delta = *measured - center;
         center = *measured;
-        confidence = matchAt(src, center, change);
+        confidence = score;
         if (hybrid) {
           change.offset = center - change.linear(old + hybrid->predicted);
           if (hybrid->accepted >= 0) {

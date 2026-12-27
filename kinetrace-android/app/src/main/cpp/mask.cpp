@@ -33,7 +33,7 @@ struct AlphaBitmap {
 // bitmaps outlive this call, and the binary one is optional.
 extern "C" JNIEXPORT jint JNICALL Java_dev_kinetrace_Native_renderMask(
     JNIEnv *env, jobject, jobject mask, jint offset, jobject overlay,
-    jobject binary) {
+    jobject binary, jfloatArray box, jbyteArray region) {
   auto src = static_cast<const uint8_t *>(env->GetDirectBufferAddress(mask));
   AlphaBitmap alpha{env, overlay}, raw{env, binary};
   if (!src || offset < 0 || !alpha.lock())
@@ -75,6 +75,23 @@ extern "C" JNIEXPORT jint JNICALL Java_dev_kinetrace_Native_renderMask(
       }
     }
   }
+  if (area < 24)
+    return area;
+  // Sample the tracking grid here, while the source mask is still locked.
+  float b[4];
+  jbyte grid[32 * 32]{};
+  env->GetFloatArrayRegion(box, 0, 4, b);
+  for (int j = 0; j < 32; j++) {
+    int y = int((b[1] + b[3] * (j + .5f) / 32) * h);
+    if (y < 0 || y >= h)
+      continue;
+    for (int i = 0; i < 32; i++) {
+      int x = int((b[0] + b[2] * (i + .5f) / 32) * w);
+      if (x >= 0 && x < w)
+        grid[j * 32 + i] = src[(size_t(y) * w + x) * 4] >= 128;
+    }
+  }
+  env->SetByteArrayRegion(region, 0, 32 * 32, grid);
   return area;
 }
 
@@ -134,4 +151,63 @@ extern "C" JNIEXPORT jboolean JNICALL Java_dev_kinetrace_Native_seedMask(
     }
   }
   return true;
+}
+
+// The temporary stream is owned by Rust. JNI borrows pixel storage just
+// for the duration of a call, even if a frame was dropped by the encoder.
+extern "C" {
+struct Recording;
+Recording *effects_create(int, size_t);
+bool effects_append(Recording *, int64_t, const float *, uint8_t, const void *,
+                    size_t);
+int64_t effects_finish(Recording *);
+int64_t effects_read(Recording *, float *, void *, size_t, uint8_t *);
+void effects_drop(Recording *);
+
+JNIEXPORT jlong JNICALL Java_dev_kinetrace_Native_createRecording(JNIEnv *,
+                                                                  jobject,
+                                                                  jint fd,
+                                                                  jint bytes) {
+  return reinterpret_cast<jlong>(effects_create(fd, bytes));
+}
+JNIEXPORT jboolean JNICALL Java_dev_kinetrace_Native_recordEffect(
+    JNIEnv *env, jobject, jlong ptr, jlong stamp, jfloatArray pose, jint tag,
+    jobject mask) {
+  AlphaBitmap raw{env, mask};
+  float p[25];
+  if (!ptr || env->GetArrayLength(pose) != 25 || (mask && !raw.lock()))
+    return false;
+  env->GetFloatArrayRegion(pose, 0, 25, p);
+  return effects_append(reinterpret_cast<Recording *>(ptr), stamp, p, tag,
+                        raw.pixels, size_t(raw.info.height) * raw.info.stride);
+}
+JNIEXPORT jlong JNICALL Java_dev_kinetrace_Native_finishRecording(JNIEnv *,
+                                                                  jobject,
+                                                                  jlong ptr) {
+  return ptr ? effects_finish(reinterpret_cast<Recording *>(ptr)) : -1;
+}
+JNIEXPORT jlong JNICALL Java_dev_kinetrace_Native_readEffect(JNIEnv *env,
+                                                             jobject, jlong ptr,
+                                                             jfloatArray pose,
+                                                             jobject mask,
+                                                             jbyteArray mode) {
+  AlphaBitmap raw{env, mask};
+  float p[25];
+  uint8_t tag = 0;
+  if (!ptr || (mask && !raw.lock()))
+    return -1;
+  auto next = effects_read(reinterpret_cast<Recording *>(ptr), p, raw.pixels,
+                           size_t(raw.info.height) * raw.info.stride, &tag);
+  if (next >= 0) {
+    env->SetFloatArrayRegion(pose, 0, 25, p);
+    env->SetByteArrayRegion(mode, 0, 1, reinterpret_cast<jbyte *>(&tag));
+  }
+  return next;
+}
+JNIEXPORT void JNICALL Java_dev_kinetrace_Native_releaseRecording(JNIEnv *,
+                                                                  jobject,
+                                                                  jlong ptr) {
+  if (ptr)
+    effects_drop(reinterpret_cast<Recording *>(ptr));
+}
 }

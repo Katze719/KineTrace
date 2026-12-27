@@ -28,8 +28,8 @@ internal data class EffectSettings(
     val active get() = mode != EffectMode.NORMAL
 }
 
-// Compositing happens before reframing, in the same coordinates as the
-// tracker. The export pass uses the same matte, trail and echo renderer.
+// Canvas path for Motion Trails and fallback preview on devices without
+// a usable external GL texture. All effects use upright tracker coordinates.
 internal class SubjectEffects(val options: EffectSettings, val w: Int, val h: Int) {
     private val scene = SceneMotion(w,h)
     private val trail = if (options.mode == EffectMode.TRAILS) MotionTrail(w,h) else null
@@ -59,8 +59,7 @@ internal class SubjectEffects(val options: EffectSettings, val w: Int, val h: In
         masked = false
     }
 
-    // Only sample the color frame when an echo is due. Export can therefore
-    // keep the full-resolution original in GPU memory for all other frames.
+    // Only sample the color frame when an echo is due.
     fun update(timeUs: Long, frame: FloatArray, mask: Bitmap?, source: () -> Bitmap?) {
         val tracked = frame[8] == 1f
         val predicted = frame[8] == 2f
@@ -69,7 +68,7 @@ internal class SubjectEffects(val options: EffectSettings, val w: Int, val h: In
         if (!tracked && !predicted) return
         lastId = frame[12]
         lastTime = timeUs
-        scene.update(frame)
+        if (options.mode == EffectMode.ECHO) scene.update(frame)
         // Keep frozen cutouts registered through brief occlusions, without
         // ever adding the occluder to the sequence.
         for (echo in echoes) echo.pose.postConcat(scene.delta)
@@ -79,10 +78,10 @@ internal class SubjectEffects(val options: EffectSettings, val w: Int, val h: In
             trail?.clear()
             return
         }
-        trail?.add(timeUs,frame,scene.delta,options.durationUs)
+        trail?.add(timeUs,frame,options.durationUs)
         if (mask == null || matte == null) return
         matte.eraseColor(Color.TRANSPARENT)
-        matteCanvas!!.drawBitmap(mask,pose.at(frame,mask,w,h),filter)
+        trace("transform matte") { matteCanvas!!.drawBitmap(mask,pose.at(frame,mask,w,h),filter) }
         dx = (frame[23]*w*.035f).coerceIn(-w*.06f,w*.06f)
         dy = (frame[24]*h*.035f).coerceIn(-h*.06f,h*.06f)
         if (options.mode != EffectMode.ECHO) return
@@ -96,9 +95,10 @@ internal class SubjectEffects(val options: EffectSettings, val w: Int, val h: In
         echo.time = timeUs
         echo.pose.reset()
         echo.bitmap.eraseColor(Color.TRANSPARENT)
-        Canvas(echo.bitmap).apply {
-            drawBitmap(matte,0f,0f,null)
-            drawBitmap(image,0f,0f,cut)
+        trace("echo capture") {
+            val canvas = Canvas(echo.bitmap)
+            canvas.drawBitmap(matte,0f,0f,null)
+            canvas.drawBitmap(image,0f,0f,cut)
         }
         echoes.add(echo)
     }
@@ -122,12 +122,10 @@ internal class SubjectEffects(val options: EffectSettings, val w: Int, val h: In
     }
 
     val backgroundStrength get() = if (masked) options.strength else 0f
-    val blurX get() = dx/w
-    val blurY get() = dy/h
 
     fun drawPreview(canvas: Canvas, frame: FloatArray, source: Bitmap?) {
         if (!valid) return
-        if (trail != null) return trail.draw(canvas,frame,options)
+        if (trail != null) return trace("trail draw") { trail.draw(canvas,frame,options) }
         if (!masked || source == null) return
         val saved = canvas.saveLayer(0f,0f,w.toFloat(),h.toFloat(),null)
         when (options.mode) {

@@ -81,6 +81,8 @@ internal fun checkEffects(context: Context, report: StringBuilder) {
     val gl = GlUtil.createEglContext(glDisplay)
     val surface = GlUtil.createFocusedPlaceholderEglSurface(gl,glDisplay)
     try {
+        checkGpuEcho(mask)
+        report.appendLine("GL freeze, ring rollover, action photo, gap and track reset passed")
         for (mode in EffectMode.entries.drop(1)) {
             val options = EffectSettings(mode,blur = true)
             val framing = options.framing(settings)
@@ -102,7 +104,7 @@ internal fun checkEffects(context: Context, report: StringBuilder) {
                 capture.append(5_100_000_000,b,mask)
                 capture.append(5_200_000_000,lost,null)
                 capture.finish(0) // Exercise a different encoder clock.
-                val shader = SubjectProgram(capture,false)
+                val shader = subjectProgram(capture,false)
                 val output = GlUtil.createTexture(W,H,false)
                 val fbo = GlUtil.createFboForTexture(output)
                 val input = GlUtil.createTexture(scene(60,true))
@@ -176,4 +178,45 @@ internal fun checkEffects(context: Context, report: StringBuilder) {
     val bg = view.getPixel(right-100,bottom)
     check(Color.red(bg) == Color.blue(bg))
     report.appendLine("Frozen copies, track reset and Live Vision passed")
+}
+
+// Exercise the same GL ring as the external-camera path. The synthetic video
+// and one-shot photo have opposite origins, so asymmetric pixels catch flips.
+@UnstableApi
+private fun checkGpuEcho(mask: Bitmap) {
+    val input = GlUtil.createTexture(scene(60,true))
+    val image = Bitmap.createBitmap(W,H,Bitmap.Config.ARGB_8888)
+    try {
+        Composite(false,W,H).use { renderer ->
+            val options = EffectSettings(EffectMode.ECHO,durationMs=400,copies=2,freeze=true)
+            fun frame(time: Long, x: Int, id: Float = 1f, predicted: Boolean = false,
+                      settings: EffectSettings = options) {
+                val pose = pose(x).apply { this[12] = id; if (predicted) this[8] = 2f }
+                GlUtil.setTexture(input,scene(x,true))
+                renderer.draw(input,time,pose,mask,settings,true,photo=image)
+                GlUtil.checkGlError()
+            }
+            frame(0,60)
+            frame(200000,100)
+            frame(400000,140)
+            check(Color.red(image.getPixel(60,54)) > 100)
+            check(Color.red(image.getPixel(100,54)) > 100)
+            check(image.getPixel(60,H-54) == Color.BLUE)
+            frame(500000,180,predicted=true)
+            check(image.getPixel(60,54) == Color.BLUE)
+            frame(600000,180)
+            check(Color.red(image.getPixel(60,54)) > 100)
+            frame(700000,180,id=2f)
+            check(image.getPixel(60,54) == Color.BLUE)
+            frame(1000000,60,id=2f)
+            check(image.getPixel(180,54) == Color.BLUE)
+            val moving = options.copy(freeze=false)
+            frame(1100000,60,settings=moving)
+            frame(1300000,100,settings=moving)
+            frame(1500000,140,settings=moving)
+            check(image.getPixel(60,54) == Color.BLUE)
+            check(Color.red(image.getPixel(100,54)) > 80)
+            check(image.getPixel(140,54) == Color.RED)
+        }
+    } finally { GlUtil.deleteTexture(input) }
 }

@@ -1,6 +1,8 @@
 #[cfg(target_os = "android")]
 mod android;
 pub mod camera;
+#[cfg(any(target_os = "android", test))]
+mod effects;
 pub mod runtime;
 pub mod stabilization;
 

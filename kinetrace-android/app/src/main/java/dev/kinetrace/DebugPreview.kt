@@ -50,7 +50,7 @@ internal fun Activity.pickDebugView(current: PreviewStage, select: (PreviewStage
     dialog.show()
 }
 
-internal class DebugPreview(private val context: Context, val stage: PreviewStage, w: Int, h: Int) {
+internal class DebugPreview(private val context: Context, val stage: PreviewStage, w: Int, h: Int, val gpu: Boolean = false) {
     val vision = if (stage == PreviewStage.VISION) LiveVision(context) else null
     private val image = if (stage.nativeCode == 0) null else Bitmap.createBitmap(w,h,Bitmap.Config.ALPHA_8)
     val pixels = image?.let { ByteBuffer.allocateDirect(it.byteCount) }
@@ -73,7 +73,7 @@ internal class DebugPreview(private val context: Context, val stage: PreviewStag
     // The UI copies the pending frame before MainActivity releases the slot.
     // onDraw never reads a buffer that the camera can be writing to.
     fun publish() {
-        if (image != null && pixels != null) {
+        if (!gpu && image != null && pixels != null) {
             pixels.rewind()
             image.copyPixelsFromBuffer(pixels)
         }
@@ -102,14 +102,14 @@ internal class DebugPreview(private val context: Context, val stage: PreviewStag
 
     fun draw(canvas: Canvas, width: Int, height: Int, frame: FloatArray, mask: MaskShape?,
              locked: Boolean = false) {
-        canvas.drawColor(Color.BLACK)
+        if (!gpu) canvas.drawColor(Color.BLACK)
         if (!initialized) return
         val w = width.toFloat()
         val h = height.toFloat()
         area.set(0,0,width,height)
         paint.color = Color.WHITE
         val bitmap = if (stage == PreviewStage.MASK) mask?.binary else image
-        if (bitmap != null) canvas.drawBitmap(bitmap,null,area,paint)
+        if (!gpu && bitmap != null) canvas.drawBitmap(bitmap,null,area,paint)
         val needsTarget = locked && (stage == PreviewStage.MASK || stage == PreviewStage.KALMAN)
         if (bitmap == null || needsTarget) {
             val message = context.getString(when {

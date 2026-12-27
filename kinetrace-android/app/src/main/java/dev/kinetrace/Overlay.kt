@@ -30,15 +30,21 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
     private var stabilized = false
     var effects: SubjectEffects? = null
     private var source: Bitmap? = null
-    private var divider = .5f
+    var gpu = false
+    var gpuEffect: EffectSettings? = null
+    private val options get() = gpuEffect ?: effects?.options
+    @Volatile var divider = .5f
+        private set
     private var dividing = false
-    private val comparing get() = effects?.options?.let { it.lock && it.compare } == true &&
-        debug == null && stabilized && source != null
+    private val comparing get() = options?.let { it.lock && it.compare } == true &&
+        debug == null && stabilized && (gpu || source != null)
     private val split get() = (bounds?.left ?: 0) + divider*(bounds?.width() ?: width)
     private val original = Paint(Paint.FILTER_BITMAP_FLAG)
     private val full = Rect()
 
-    val canSavePhoto get() = source != null && effects?.let {
+    val canSavePhoto get() = if (gpu) {
+        gpuEffect?.mode == EffectMode.ECHO && shape?.binary != null && data[8] == 1f
+    } else source != null && effects?.let {
         it.options.mode == EffectMode.ECHO && it.backgroundStrength > 0f
     } == true
 
@@ -58,7 +64,7 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
         full.set(0,0,width,height)
         canvas.save()
         canvas.clipRect(0f,0f,x,height.toFloat())
-        canvas.drawBitmap(source!!,null,full,original)
+        source?.let { canvas.drawBitmap(it,null,full,original) }
         canvas.restore()
         original.color = Color.WHITE
         canvas.drawRect(x-r,0f,x+r,height.toFloat(),original)
@@ -109,7 +115,7 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
              weak: Boolean, preview: DebugPreview?, image: Bitmap? = null) {
         debug = preview
         source = image
-        effects?.update(stamp/1000,frame,mask?.binary) { image }
+        effects?.let { trace("effect update") { it.update(stamp/1000,frame,mask?.binary) { image } } }
         shape = mask
         selecting = pending
         uncertain = weak
@@ -217,8 +223,8 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
             val bitmap = shape?.bitmap
             val mint = 0xff44f5bf.toInt()
             val color = if (data[8]==1f && !uncertain) mint else 0xffffce58.toInt()
-            val showCue = effects == null || data[8] == 2f ||
-                (effects?.options?.needsMask == true && shape?.binary == null)
+            val showCue = options == null || data[8] == 2f ||
+                (options?.needsMask == true && shape?.binary == null)
             if (point != null) {
                 val r = resources.displayMetrics.density
                 paint.color = mint
@@ -229,7 +235,7 @@ internal class Overlay(context: Context, private val select: (Prompt) -> Unit) :
                 postInvalidateOnAnimation()
             } else if (showCue && (data[8]==1f || data[8]==2f)) {
                 if (bitmap == null) rect(data[0],data[1],data[2],data[3],color)
-                else {
+                else if (!gpu) {
                     tint.color = color
                     canvas.drawBitmap(bitmap,pose.at(data,bitmap,width,height),tint)
                 }

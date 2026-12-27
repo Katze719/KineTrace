@@ -28,16 +28,24 @@ internal fun checkDebugPreview(context: Context, report: StringBuilder) {
     mask.rewind()
     val shape = checkNotNull(renderer.render(bounds,1f,1f,w,h,mask,keepBinary = true))
     checkFrameDelivery(context,shape)
+    val pool = MaskRenderer(reuse = true)
+    var held: MaskShape? = null
     for (binary in listOf(false,true)) {
+        val planes = mutableSetOf<Bitmap>()
         val times = LongArray(60)
         repeat(80) { i ->
             mask.rewind()
             val start = System.nanoTime()
-            val output = checkNotNull(renderer.render(bounds,1f,1f,w,h,mask,binary))
+            val output = checkNotNull(pool.render(bounds,1f,1f,w,h,mask,binary,held))
             val elapsed = System.nanoTime() - start
             if (i >= 20) times[i-20] = elapsed
             check(output.foreground.contentEquals(shape.foreground))
+            check(output.bitmap !== held?.bitmap)
+            planes.add(output.bitmap)
+            output.binary?.let { planes.add(it) }
+            held = output
         }
+        check(planes.size == if (binary) 4 else 2)
         times.sort()
         report.appendLine("Mask render binary=$binary median_us=${times[30]/1000} p90_us=${times[54]/1000}")
     }

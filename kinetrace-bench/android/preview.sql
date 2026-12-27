@@ -8,7 +8,9 @@ WITH stages AS (
   WHERE dur > 0 AND name IN (
     'wait for image','camera poll','downsample Y','YUV to RGBA','prepare Y',
     'Y / tracking / crop','tracker','crop','mask inference','mask prompt','EdgeTAM','mask render',
-    'mask refine','preview overlay','debug publish','MagicTouch','isolate tap'
+    'mask refine','preview overlay','debug publish','MagicTouch','isolate tap',
+    'RGBA to bitmap','effect update','echo capture','transform matte','GL preview','GL submit',
+    'GL echo capture','GL acquire','GL mask upload','effect record','GL export','trail draw'
   )
 ), masks AS (
   SELECT t.name, c.ts, c.value FROM counter c JOIN counter_track t ON c.track_id=t.id

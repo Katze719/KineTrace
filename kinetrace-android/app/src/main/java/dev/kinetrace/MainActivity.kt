@@ -23,6 +23,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
     private val worker = HandlerThread("kt-analysis").apply { start() }
     private val handler = Handler(worker.looper)
     private val frames = PreviewFrames()
+    @Volatile private var gl: CameraGl? = null // Only the camera handler uses the context.
+    private var direct = false
+    @Volatile private var viewSettings = ViewSettings()
     private val folder by lazy { recordingsFolder() }
     private lateinit var texture: TextureView
     private lateinit var overlay: Overlay
@@ -246,17 +249,21 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             }
         }
         photoButton = button(R.string.effect_photo) {
-            val photo = overlay.actionPhoto() ?: return@button
+            val gpu = overlay.gpu
+            val bitmap = if (gpu) null else overlay.actionPhoto() ?: return@button
             savingPhoto = true
             photoButton.isEnabled = false
-            kotlin.concurrent.thread(name = "kt-photo") {
-                val error = runCatching { saveActionPhoto(photo) }.exceptionOrNull()
-                runOnUiThread {
-                    if (!isDestroyed) {
-                        savingPhoto = false
-                        if (error == null) Toast.makeText(this,R.string.photo_saved,Toast.LENGTH_SHORT).show()
-                        else message(error)
-                        updateButtons()
+            handler.post {
+                val photo = runCatching { checkNotNull(bitmap ?: gl?.photo()) }
+                kotlin.concurrent.thread(name = "kt-photo") {
+                    val error = runCatching { saveActionPhoto(photo.getOrThrow()) }.exceptionOrNull()
+                    runOnUiThread {
+                        if (!isDestroyed) {
+                            savingPhoto = false
+                            if (error == null) Toast.makeText(this,R.string.photo_saved,Toast.LENGTH_SHORT).show()
+                            else message(error)
+                            updateButtons()
+                        }
                     }
                 }
             }
@@ -289,22 +296,38 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         if (!allowed(CAMERA)) requestPermissions(arrayOf(CAMERA),1)
     }
 
+    private fun refreshView() {
+        val vision = debugPreview?.vision
+        val visible = debugPreview == null || vision != null
+        val video = videoMode.isChecked
+        viewSettings = ViewSettings(
+            if (visible && !benchmarking) effect else EffectSettings(),
+            visible && (effect.lock || video && (framing.live || vision != null)),
+            framing.needsSubject,video && square.isChecked,
+            vision?.scale(overlay.layoutParams.height.coerceAtLeast(1)) ?: 0f,
+            debugPreview?.stage == PreviewStage.MASK)
+    }
+
     private fun configureDebug() {
         val mode = if (benchmarking) PreviewStage.CAMERA else previewStage
         debugPreview = if (mode == PreviewStage.CAMERA) null
-            else DebugPreview(this,mode,debugSize.width,debugSize.height)
+            else DebugPreview(this,mode,debugSize.width,debugSize.height,overlay.gpu && (mode == PreviewStage.VISION || mode == PreviewStage.MASK))
         val vision = mode == PreviewStage.VISION
         val showEffect = !benchmarking && effect.active && (vision || mode == PreviewStage.CAMERA)
-        overlay.effects = if (showEffect) SubjectEffects(effect,debugSize.width,debugSize.height) else null
-        previewColor = if (vision || showEffect && effect.needsColor)
+        overlay.gpuEffect = if (showEffect && overlay.gpu) effect else null
+        overlay.effects = if (showEffect && (!overlay.gpu || effect.mode == EffectMode.TRAILS))
+            SubjectEffects(effect,debugSize.width,debugSize.height) else null
+        previewColor = if (!overlay.gpu && (vision || showEffect && effect.needsColor))
             PreviewColor(debugSize.width,debugSize.height) else null
         val binary = vision || mode == PreviewStage.MASK || effect.needsMask
-        handler.post { masks?.keepBinary = binary }
+        refreshView()
+        handler.post { masks?.keepBinary = binary; gl?.renderer?.clear() }
         updateButtons()
     }
 
     private fun configureFraming() {
         framing = effect.framing(settings)
+        refreshView()
         val options = framing.options
         val isSquare = videoMode.isChecked && square.isChecked
         val locked = videoMode.isChecked && framing.locksStart
@@ -423,6 +446,8 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             masks = null
             if (handle!=0L) Native.close(handle)
             handle = 0
+            gl?.close()
+            gl = null
             pending = null
             test = null
             result.fill(0f)
@@ -469,18 +494,28 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 for (v in videos) {
                     val analyses = ys.filter { it.width*v.height==it.height*v.width && it.width<=1280 }
                         .sortedWith(compareBy<Size> { it.width < 480 }.thenBy { abs(it.width-640) })
-                    surface.setDefaultBufferSize(v.width,v.height)
-                    val target = Surface(surface)
-                    try {
-                        for (a in analyses) {
+                    for (a in analyses) {
+                        val divisor = if (a.width >= 960) 2 else 1
+                        val aw = (if (rotation%180==0) a.width else a.height)/divisor
+                        val ah = (if (rotation%180==0) a.height else a.width)/divisor
+                        val outW = if (rotation%180==0) v.width else v.height
+                        val outH = if (rotation%180==0) v.height else v.width
+                        surface.setDefaultBufferSize(outW,outH)
+                        gl = if (direct) null else CameraGl.create(surface,displayDegrees,aw,ah)
+                        val input = gl?.input ?: surface
+                        input.setDefaultBufferSize(v.width,v.height)
+                        val target = Surface(input)
+                        try {
                             requested = previewRate(ranges,fps,
                                 config.getOutputMinFrameDuration(SurfaceTexture::class.java,v),
                                 config.getOutputMinFrameDuration(ImageFormat.YUV_420_888,a))
                             handle = Native.open(id,target,v.width,v.height,a.width,a.height,
                                 rotation,realtime,fps.lower,fps.upper,requested.lower,requested.upper)
                             if (handle!=0L) { analysisSize=a; break }
-                        }
-                    } finally { target.release() }
+                        } finally { target.release() }
+                        gl?.close()
+                        gl = null
+                    }
                     if (handle!=0L) { size=v; break }
                 }
                 check(handle!=0L) { getString(R.string.unsupported_streams) }
@@ -491,12 +526,13 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 val divisor = if (analysis.width >= 960) 2 else 1
                 val aw = (if (rotation%180==0) analysis.width else analysis.height)/divisor
                 val ah = (if (rotation%180==0) analysis.height else analysis.width)/divisor
-                masks = MaskWorker(applicationContext, handler, aw, ah, test) { time, id, mask ->
+                masks = MaskWorker(applicationContext, handler, aw, ah, test,gl != null) { time, id, mask ->
                     handle != 0L && Native.refine(handle,time,id,mask.box,mask.quality,mask.foreground)
                 }
                 val ratio = if (rotation%180==0) size.width.toFloat()/size.height else size.height.toFloat()/size.width
                 // SurfaceTexture already applies the sensor-to-natural-display transform.
-                val angle = -displayDegrees
+                val gpu = gl != null
+                val angle = if (gpu) 0 else -displayDegrees
                 runOnUiThread {
                     if (opened!==surface) return@runOnUiThread
                     val w = min(stage.width,(stage.height*ratio).roundToInt())
@@ -510,6 +546,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                     transformed = false
                     texture.clipBounds = null
                     texture.setTransform(orientation)
+                    overlay.gpu = gpu
                     overlay.realtime = realtime
                     canRecord = size in encodable
                     benchmarking = measure
@@ -564,7 +601,9 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val rgb = if (publish) color?.pixels else null
             val debug = if (publish) stage else null
             val stamp = trace("camera poll") {
-                Native.poll(handle,pending?.box,thermal,result,pixels ?: rgb,
+                val reuse = pixels != null && pending == null && stage == null &&
+                    rgb == null && masks?.canReuse(now) == true
+                Native.poll(handle,pending?.box,thermal,result,pixels ?: rgb,reuse,
                     debug?.stage?.nativeCode ?: 0,debug?.pixels,debug?.stride ?: 0,debug?.stats)
             }
             if (stamp > 0 && result[18] != 0f && rgb != null && pixels != null) {
@@ -577,17 +616,36 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
                 pending = null
                 lastImage = now
                 recorder?.let { writer ->
-                    effectRecording?.append(stamp,result,masks?.shape?.binary)
+                    effectRecording?.let { trace("effect record") { it.append(stamp,result,masks?.shape?.binary) } }
                     test?.observe((now-started).coerceAtLeast(0),writer,thermal,result)
                     if (thermal>=PowerManager.THERMAL_STATUS_CRITICAL || destLowSpace(now)) {
                         test?.report("early stop thermal=$thermal or low storage")
                         finishClip(false)
                     }
                 }
+                // Let the UI prepare cues while the GPU submits this same pose.
                 val queued = publish && frames.offer(result,stamp,inputTime,(now-started)/1000,
                     masks?.shape,masks?.selecting,masks?.uncertain == true,debug,color)
                 masks?.pace?.preview(queued)
                 if (queued) overlay.postOnAnimation(renderPreview)
+                gl?.let { camera ->
+                    try {
+                        trace("GL preview") {
+                            camera.draw(stamp,result,masks?.shape,masks?.uncertain == true,viewSettings,
+                                debug?.takeIf { it.vision != null },overlay.divider)
+                        }
+                    } catch (e: Exception) {
+                        Log.w("KineTrace","Preview surface lost",e)
+                        runOnUiThread {
+                            if (active && opened != null && gl === camera) {
+                                direct = true
+                                disconnect()
+                                connect()
+                            }
+                        }
+                        return
+                    }
+                }
             } else if (now-lastImage>4000) {
                 lastImage = now
                 runOnUiThread { status.setText(R.string.no_camera_frames) }
@@ -605,7 +663,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
         val stabilized = (debug == null || vision) && (effect.lock || videoMode.isChecked && (framing.live || vision)) &&
             (!framing.needsSubject || displayFrame[8]!=0f)
         overlay.frameView(displayFrame,stabilized,videoMode.isChecked && square.isChecked)
-        if (stabilized || transformed) {
+        if (!overlay.gpu && (stabilized || transformed)) {
             previewMatrix.setConcat(overlay.viewport,orientation)
             texture.clipBounds = if (vision) null else overlay.bounds
             texture.setTransform(previewMatrix)
@@ -667,6 +725,7 @@ class MainActivity : Activity(), TextureView.SurfaceTextureListener {
             val input = writer.prepare(size,BuildConfig.SOUND && allowed(RECORD_AUDIO))
             check(Native.configure(handle,input)) { getString(R.string.unsupported_recording) }
             writer.start(rotation)
+            gl?.renderer?.clear()
             started = SystemClock.elapsedRealtime()
             recorder = writer
             current = dest

@@ -10,28 +10,33 @@ internal class MaskShape(val bitmap: Bitmap, val box: FloatArray, val quality: F
 
 // Convert the SDK-owned RGBA image before closing it. The resulting alpha
 // bitmap can be tinted in the preview without touching the camera surface.
-internal class MaskRenderer {
+internal class MaskRenderer(private val reuse: Boolean = false) {
+    // Only the GL path can recycle planes. All CPU consumers and GL uploads
+    // finish on the camera handler. HWUI never sees these mutable pixels.
+    private val planes = arrayOfNulls<Bitmap>(4)
+    private fun plane(slot: Int, w: Int, h: Int): Bitmap {
+        val existing = planes[slot]
+        if (existing != null && existing.width == w && existing.height == h) return existing
+        return Bitmap.createBitmap(w,h,Bitmap.Config.ALPHA_8).also { if (reuse) planes[slot] = it }
+    }
+
     fun render(bounds: RectF, score: Float, quality: Float, w: Int, h: Int, mask: ByteBuffer,
-               keepBinary: Boolean = false): MaskShape? {
+               keepBinary: Boolean = false, held: MaskShape? = null): MaskShape? {
         if (!(score > 0 && quality >= .45f) || bounds.isEmpty) return null
         if (w <= 0 || h <= 0 || mask.remaining().toLong() != w.toLong()*h*4) return null
         val b = RectF(bounds)
         if (!b.intersect(0f,0f,1f,1f) || b.width()*b.height() > .93f) return null
-        val bitmap = Bitmap.createBitmap(w,h,Bitmap.Config.ALPHA_8)
-        val binary = if (keepBinary) Bitmap.createBitmap(w,h,Bitmap.Config.ALPHA_8) else null
+        val slot = if (held != null && held.bitmap === planes[0]) 2 else 0
+        val bitmap = plane(slot,w,h)
+        val binary = if (keepBinary) plane(slot+1,w,h) else null
         val source = if (mask.isDirect) mask else ByteBuffer.allocateDirect(mask.remaining()).apply {
             put(mask.duplicate())
             flip()
         }
-        val offset = source.position()
-        if (Native.renderMask(source,offset,bitmap,binary) < 24) return null
+        val box = floatArrayOf(b.left,b.top,b.width(),b.height())
         val region = ByteArray(32*32)
-        for (i in region.indices) {
-            val x = ((b.left+b.width()*(i%32+.5f)/32)*w).toInt()
-            val y = ((b.top+b.height()*(i/32+.5f)/32)*h).toInt()
-            if (x in 0 until w && y in 0 until h && source.get(offset+(y*w+x)*4) < 0) region[i] = 1
-        }
-        return MaskShape(bitmap,floatArrayOf(b.left,b.top,b.width(),b.height()), quality,region,binary)
+        if (Native.renderMask(source,source.position(),bitmap,binary,box,region) < 24) return null
+        return MaskShape(bitmap,box,quality,region,binary)
     }
 }
 

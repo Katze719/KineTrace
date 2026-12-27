@@ -1,4 +1,5 @@
 #include "frame_signal.hpp"
+#include "mask_refresh.hpp"
 #include "yuv.hpp"
 #include <android/log.h>
 #include <android/native_window_jni.h>
@@ -105,6 +106,29 @@ struct Engine {
   std::unique_ptr<Capture> capture;
   int width, height, minFps, maxFps, previewMin, previewMax, rotation;
   bool warm = false;
+  bool trackingOnly = false;
+  kt::MaskRefresh refresh;
+
+  bool needsColor(KtView y, int64_t stamp, const float *pose, bool reuse) {
+    // Borrow an upright view of Y. Negative strides avoid rotating a copy.
+    if (rotation == 90 || rotation == 180) {
+      y.data += (y.height - 1) * y.row;
+      y.row = -y.row;
+    }
+    if (rotation == 270 || rotation == 180) {
+      y.data += (y.width - 1) * y.pixel;
+      y.pixel = -y.pixel;
+    }
+    if (rotation % 180) {
+      std::swap(y.width, y.height);
+      std::swap(y.row, y.pixel);
+    }
+    bool request =
+        refresh.needsImage(y, stamp / 1000, pose, trackingOnly && reuse);
+    if (!request)
+      ATrace_setCounter("stable mask reused", stamp / 1000);
+    return request;
+  }
   std::vector<uint8_t> reduced;
   uint64_t id = 0;
   bool realtime = false;
@@ -212,7 +236,10 @@ KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_preview(JNIEnv *, jobject,
                                                           jlong ptr,
                                                           jboolean enabled,
                                                           jboolean benchmark) {
-  return live_preview(engine(ptr)->live, enabled, benchmark);
+  auto &e = *engine(ptr);
+  e.trackingOnly = enabled && !benchmark;
+  e.refresh.reset();
+  return live_preview(e.live, enabled, benchmark);
 }
 KT_JNI jboolean JNICALL Java_dev_kinetrace_Native_measurements(JNIEnv *env,
                                                                jobject,
@@ -263,8 +290,8 @@ static bool plane(AImage *image, int i, int w, int h, KtView &v) {
 
 KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
     JNIEnv *env, jobject, jlong ptr, jfloatArray tap, jint thermal,
-    jfloatArray result, jobject rgba, jint stage, jobject luma, jint stride,
-    jfloatArray stats) {
+    jfloatArray result, jobject rgba, jboolean reuse, jint stage, jobject luma,
+    jint stride, jfloatArray stats) {
   auto &e = *engine(ptr);
   // Back off at MODERATE and wait for NONE before raising the rate again.
   if (e.previewMax > e.maxFps &&
@@ -291,17 +318,6 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
     y = {e.reduced.data(), e.width / 2, e.height / 2, e.width / 2, 1};
   }
   float box[4], out[25]{};
-  if (rgba && env->GetDirectBufferCapacity(rgba) >= y.width * y.height * 4) {
-    KtView u{}, v{};
-    auto dst = static_cast<uint8_t *>(env->GetDirectBufferAddress(rgba));
-    if (dst && plane(raw, 1, e.width / 2, e.height / 2, u) &&
-        plane(raw, 2, e.width / 2, e.height / 2, v)) {
-      ATrace_beginSection("YUV to RGBA");
-      kt::rgba(y, u, v, e.rotation, dst);
-      ATrace_endSection();
-      out[18] = 1;
-    }
-  }
   if (tap)
     env->GetFloatArrayRegion(tap, 0, 4, box);
   KtDebugFrame frame;
@@ -334,6 +350,19 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_poll(
   ATrace_endSection();
   if (!ok)
     return 0;
+  // The current pose and luma decide whether the model needs this image.
+  if (rgba && env->GetDirectBufferCapacity(rgba) >= y.width * y.height * 4 &&
+      e.needsColor(y, stamp, out, reuse && !tap)) {
+    KtView u{}, v{};
+    auto dst = static_cast<uint8_t *>(env->GetDirectBufferAddress(rgba));
+    if (dst && plane(raw, 1, e.width / 2, e.height / 2, u) &&
+        plane(raw, 2, e.width / 2, e.height / 2, v)) {
+      ATrace_beginSection("YUV to RGBA");
+      kt::rgba(y, u, v, e.rotation, dst);
+      ATrace_endSection();
+      out[18] = 1;
+    }
+  }
   if (debug) {
     const float header[] = {frame.gain_q8 / 256.f,
                             frame.reused ? -1.f : float(frame.count), frame.vx,
@@ -401,3 +430,37 @@ KT_JNI jlong JNICALL Java_dev_kinetrace_Native_differenceBench(
   return std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() /
          50;
 }
+
+#ifndef NDEBUG
+// Reproducible, camera-free instrumentation. Feed generated upright luma
+// through the same Rust/C++ tracker and accept real asynchronous corrections.
+KT_JNI jlong JNICALL Java_dev_kinetrace_TrackingReplay_create(JNIEnv *,
+                                                              jobject) {
+  auto e = std::make_unique<Engine>();
+  e->rotation = 0;
+  e->live = live_new(1920, 1080, 640, 360, 0, false);
+  e->trackingOnly = true;
+  if (!e->live || !live_preview(e->live, true, false))
+    return 0;
+  return reinterpret_cast<jlong>(e.release());
+}
+KT_JNI jboolean JNICALL Java_dev_kinetrace_TrackingReplay_step(
+    JNIEnv *env, jobject, jlong ptr, jobject plane, jlong stamp,
+    jfloatArray tap, jfloatArray pose, jboolean request, jboolean reuse) {
+  auto &e = *engine(ptr);
+  auto data = static_cast<uint8_t *>(env->GetDirectBufferAddress(plane));
+  if (!data || env->GetDirectBufferCapacity(plane) < 640 * 360)
+    return false;
+  float out[25]{}, box[4];
+  if (tap)
+    env->GetFloatArrayRegion(tap, 0, 4, box);
+  if (!live_frame(e.live, data, 640 * 360, 640, 1, stamp / 1000, 0,
+                  tap ? box : nullptr, 0, out, nullptr))
+    return false;
+  if (request &&
+      e.needsColor({data, 640, 360, 640, 1}, stamp, out, reuse && !tap))
+    out[18] = 1;
+  env->SetFloatArrayRegion(pose, 0, 25, out);
+  return true;
+}
+#endif

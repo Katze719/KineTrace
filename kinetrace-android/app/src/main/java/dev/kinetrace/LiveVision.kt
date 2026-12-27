@@ -54,7 +54,7 @@ internal class LiveVision(context: Context) {
         }
     }
 
-    private fun scale(height: Int) = .5f*(1f-min(46*density/height,.2f))
+    fun scale(height: Int) = .5f*(1f-min(46*density/height,.2f))
 
     // Only the original pane accepts selection. Drag coordinates remain
     // clamped to it even after crossing into another pane.
@@ -71,7 +71,7 @@ internal class LiveVision(context: Context) {
     fun draw(canvas: Canvas, width: Int, height: Int, frame: FloatArray, mask: MaskShape?,
              image: Bitmap?, effects: SubjectEffects?, debug: DebugPreview, viewport: Matrix,
              bounds: Rect?, drag: RectF?) {
-        canvas.drawColor(0xff08141b.toInt())
+        if (!debug.gpu) canvas.drawColor(0xff08141b.toInt())
         val s = scale(height)
         val unit = min(density,height/300f)
         area.set(0,0,width,height)
@@ -97,9 +97,9 @@ internal class LiveVision(context: Context) {
                 }
                 1 -> debug.draw(canvas,width,height,frame,mask)
                 2 -> {
-                    canvas.drawColor(Color.BLACK)
+                    if (!debug.gpu) canvas.drawColor(Color.BLACK)
                     if (binary != null && frame[8] == 1f) {
-                        canvas.drawBitmap(binary,pose.at(frame,binary,width,height),paint)
+                        if (!debug.gpu) canvas.drawBitmap(binary,pose.at(frame,binary,width,height),paint)
                     } else {
                         val hint = if (frame[8] == 0f) select else waiting
                         canvas.drawText(hint,(width-paint.measureText(hint))*.5f,height*.5f,paint)
@@ -113,6 +113,9 @@ internal class LiveVision(context: Context) {
                         canvas.scale(width.toFloat()/image.width,height.toFloat()/image.height)
                         canvas.drawBitmap(image,0f,0f,paint)
                         effects?.drawPreview(canvas,frame,image)
+                    } else if (debug.gpu && effects != null) {
+                        canvas.scale(width.toFloat()/effects.w,height.toFloat()/effects.h)
+                        effects.drawPreview(canvas,frame,null)
                     }
                     canvas.restore()
                 }

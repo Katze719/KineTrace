@@ -56,7 +56,7 @@ internal class PreviewFrames {
         displayed = pending
         pending = previous
         displayed.debug?.let { trace("debug publish") { it.publish() } }
-        displayed.color?.publish()
+        displayed.color?.let { trace("RGBA to bitmap") { it.publish() } }
         queued = false
         return displayed
     }

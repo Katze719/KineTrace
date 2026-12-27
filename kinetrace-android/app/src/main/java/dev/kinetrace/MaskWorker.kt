@@ -14,6 +14,7 @@ import java.nio.ByteBuffer
 internal class MaskWorker(
     private val context: Context, private val camera: Handler,
     private val width: Int, private val height: Int, private val run: DeviceRun?,
+    recycleMasks: Boolean = false,
     private val refine: (Long, Long, MaskShape) -> Boolean
 ) : AutoCloseable {
     private class Frame(val pixels: ByteBuffer, val stamp: Long, val id: Long,
@@ -44,7 +45,7 @@ internal class MaskWorker(
     val selecting get() = selection?.takeIf { !disabled && shape == null && SystemClock.elapsedRealtime()-started < 1200 }
 
     // Worker thread only.
-    private val renderer = MaskRenderer()
+    private val renderer = MaskRenderer(recycleMasks)
     @Volatile var keepBinary = false
     // Mali-G77 on the Nord 2 needs over six seconds to compile the GPU graph.
     private var gpu = run?.gpu ?: (Build.HARDWARE != "mt6893" && Build.SUPPORTED_ABIS.first() != "x86_64")
@@ -98,6 +99,11 @@ internal class MaskWorker(
         next = 0L
     }
 
+    // Restrict reduced cadence to confident masks after initial selection.
+    // The tracker still inspects each frame and can wake the model immediately.
+    fun canReuse(now: Long) = shape != null && !uncertain && !needsPrompt &&
+        !retry && now-started >= 600 && now-lastGood < 400
+
     fun acquire(now: Long, prompt: Prompt?, thermal: Int): ByteBuffer? {
         if (disabled || closed || thermal >= PowerManager.THERMAL_STATUS_CRITICAL) return null
         // Preserve the exact frame for a new tap. For periodic updates, wait
@@ -139,27 +145,28 @@ internal class MaskWorker(
         if (busy) waiting = frame else launch(frame)
     }
 
-    private fun infer(frame: Frame): MaskShape? {
+    private fun infer(frame: Frame, held: MaskShape?): MaskShape? {
         val time = maxOf(frame.stamp/1000000, lastMs+2)
         lastMs = time
         var output: MaskShape? = null
         if (frame.prompt != null) lastPrompt = frame.prompt
         model!!.track(frame.pixels,width,height,time,frame.prompt) { box, score, iou, w, h, mask ->
-            if (w == width && h == height) output = renderer.render(box,score,iou,w,h,mask,keepBinary)
+            if (w == width && h == height) output = renderer.render(box,score,iou,w,h,mask,keepBinary,held)
         }
         return output
     }
 
     private fun launch(frame: Frame) {
         busy = true
+        val held = shape // A rejected result must not overwrite the accepted mask.
         worker.post {
             val begin = SystemClock.elapsedRealtime()
-            var attempt = runCatching { trace("mask inference") { infer(frame) } }
+            var attempt = runCatching { trace("mask inference") { infer(frame,held) } }
             if (attempt.isFailure && gpu) {
                 runCatching { model?.close() }
                 gpu = false
                 if (openModel()) attempt = runCatching {
-                    infer(Frame(frame.pixels,frame.stamp,frame.id,frame.prompt ?: lastPrompt,frame.generation,frame.start))
+                    infer(Frame(frame.pixels,frame.stamp,frame.id,frame.prompt ?: lastPrompt,frame.generation,frame.start),held)
                 }
             }
             val took = SystemClock.elapsedRealtime()-begin
